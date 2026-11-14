@@ -5,6 +5,19 @@ This project follows [Semantic Versioning](https://semver.org/): patch releases 
 minor releases add to the public API without changing what already exists, and major releases may
 change it with a documented migration.
 
+## Unreleased
+
+### Changed
+- Internal: the retry decisions (retry or not, how long to wait, when to stop) moved out of
+  `ResilientSession` into `requests_resilient.core`, an engine that performs no I/O and imports
+  only the standard library. `ResilientSession` now drives it. This is groundwork for supporting
+  other HTTP clients with the same policy; see `docs/design/0001-sans-io-core.md`.
+  `requests_resilient.core` is provisional and may change before 1.0.
+
+### Notes
+- No behaviour change and no change to the existing public API. A new characterization suite
+  (`tests/test_session_behaviour.py`) pins down the retry behaviour of 0.3.2 and passes unchanged.
+
 ## 0.3.2 - 2026-11-13
 
 ### Fixed
