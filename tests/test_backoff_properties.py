@@ -139,7 +139,7 @@ def test_L5_jitter_on_exact_formula(attempt: int, base: float, factor: float, ma
     )
     raw = raw_value(attempt, base, factor, max_val)
     expected = raw * (0.5 + 0.5 * u)
-    with mock.patch("requests_resilient.retry.random.random", return_value=u):
+    with mock.patch("random.random", return_value=u):
         result = cfg.wait_for_attempt(attempt)
     assert result == pytest.approx(expected, rel=1e-9, abs=1e-9)
 
@@ -164,7 +164,7 @@ def test_L6_jitter_on_bounded(attempt: int, base: float, factor: float, max_val:
         jitter=True,
     )
     raw = raw_value(attempt, base, factor, max_val)
-    with mock.patch("requests_resilient.retry.random.random", return_value=u):
+    with mock.patch("random.random", return_value=u):
         result = cfg.wait_for_attempt(attempt)
     lower = 0.5 * raw
     upper = raw
