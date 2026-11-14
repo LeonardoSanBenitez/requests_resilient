@@ -8,13 +8,11 @@ from typing import Any
 
 import requests
 
+from requests_resilient.core import Decision, ErrorKind, Outcome, Reason, RetryEngine, Sleep, Stop
 from requests_resilient.errors import MaxRetriesExceededError
-from requests_resilient.retry import RetryConfig
+from requests_resilient.retry import RetryConfig, retry_after_header
 
 logger = logging.getLogger(__name__)
-
-# HTTP methods that are safe to retry without side-effects.
-_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
 
 
 def redact_url(url: str) -> str:
@@ -85,66 +83,65 @@ class ResilientSession(requests.Session):
         upper = method.upper()
         url_str: str = url.decode() if isinstance(url, bytes) else url
         safe_url = redact_url(url_str)  # the only form of the URL that may be logged
-        retryable_method = upper in _IDEMPOTENT_METHODS or (self.retry_on_post and upper in {"POST", "PATCH"})
+        engine = RetryEngine(cfg, upper, retry_non_idempotent=self.retry_on_post)
 
         last_exc: BaseException | None = None
+        # The last response received, kept even if a later attempt raised: when attempts run
+        # out, a real response is more useful to the caller than an exception.
         response: requests.Response | None = None
-        # The response whose Retry-After should steer the next wait. Deliberately
-        # separate from `response`: after a connection error there is no fresh
-        # response, and the previous one's header must not be reused.
-        hint_source: requests.Response | None = None
 
-        for attempt in range(cfg.max_retries):
-            # Wait before retries (not before the first attempt).
-            if attempt > 0:
-                wait = cfg.wait_before_retry(attempt, hint_source)
-                if wait is None:
-                    # Server asked to wait longer than this client is willing to
-                    # block. Hand the response back rather than sleeping on it.
-                    logger.debug(
-                        "Retry-After on %s %s exceeds retry_after_max=%.1fs — returning response",
-                        upper,
-                        safe_url,
-                        cfg.retry_after_max,
-                    )
-                    assert response is not None  # hint_source is set only from a response
-                    return response
+        decision: Decision = engine.begin()
+        while not isinstance(decision, Stop):
+            if isinstance(decision, Sleep):
                 logger.debug(
                     "Retry %d/%d for %s %s — waiting %.2fs",
-                    attempt,
+                    engine.attempts,
                     cfg.max_retries - 1,
                     upper,
                     safe_url,
-                    wait,
+                    decision.seconds,
                 )
-                time.sleep(wait)
+                time.sleep(decision.seconds)
 
             try:
                 response = super().request(method, url, **kwargs)
             except (requests.ConnectionError, requests.Timeout) as exc:
                 last_exc = exc
-                hint_source = None
-                if not (retryable_method and cfg.retry_on_exception):
+                kind = ErrorKind.TIMEOUT if isinstance(exc, requests.Timeout) else ErrorKind.CONNECTION
+                decision = engine.observe(Outcome(error=kind))
+                if isinstance(decision, Stop) and decision.reason is Reason.ERROR_NOT_RETRYABLE:
                     raise MaxRetriesExceededError(f"Request {upper} {safe_url} failed: {exc}", last_exception=exc) from exc
-                logger.debug("Connection/timeout error on attempt %d: %s", attempt + 1, exc)
+                logger.debug("Connection/timeout error on attempt %d: %s", engine.attempts, exc)
                 continue
 
-            hint_source = response
-
-            if not cfg.is_retryable(response):
+            decision = engine.observe(
+                Outcome(
+                    status=response.status_code,
+                    retryable=cfg.is_retryable(response),
+                    retry_after=retry_after_header(response),
+                )
+            )
+            if isinstance(decision, Stop) and decision.reason in (Reason.ACCEPTED, Reason.NON_IDEMPOTENT):
                 return response
-
-            if not retryable_method:
-                # Non-idempotent method: don't silently retry.
-                return response
-
             logger.debug(
                 "Response %d is retryable (attempt %d/%d)",
                 response.status_code,
-                attempt + 1,
+                engine.attempts,
                 cfg.max_retries,
             )
             last_exc = None  # response-level retry, not exception-based
+
+        if decision.reason is Reason.RETRY_AFTER_TOO_LONG:
+            # Server asked to wait longer than this client is willing to block.
+            # Hand the response back rather than sleeping on it.
+            logger.debug(
+                "Retry-After on %s %s exceeds retry_after_max=%.1fs — returning response",
+                upper,
+                safe_url,
+                cfg.retry_after_max,
+            )
+            assert response is not None  # only a response carries Retry-After
+            return response
 
         # All attempts exhausted.
         if response is not None:

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import random
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 
 import requests
+
+from requests_resilient.core import backoff_delay, parse_retry_after, retry_delay
+
+__all__ = ["RetryConfig", "parse_retry_after", "retry_after_header"]
 
 
 def _default_is_retryable(response: requests.Response) -> bool:
@@ -19,61 +20,18 @@ def _default_is_retryable(response: requests.Response) -> bool:
     return response.status_code >= 500 or response.status_code == 429
 
 
-def parse_retry_after(value: object, now: datetime | None = None) -> float | None:
-    """Parse a ``Retry-After`` header value into a delay in seconds.
+def retry_after_header(response: object) -> str | None:
+    """The raw ``Retry-After`` value of ``response``, or ``None``.
 
-    RFC 9110 allows two forms, and real servers send both:
-
-    * ``delay-seconds`` — a non-negative integer, e.g. ``Retry-After: 120``
-    * ``HTTP-date``     — e.g. ``Retry-After: Wed, 21 Oct 2026 07:28:00 GMT``
-
-    Args:
-        value: The raw header value. Anything that is not a string (missing
-            header, or a mock in a test) yields ``None`` rather than raising.
-        now: Reference time for the date form; defaults to the current UTC
-            time. Injectable so the behaviour is testable without freezing
-            the clock.
-
-    Returns:
-        The delay in seconds, never negative; ``0.0`` for a date already in
-        the past. ``None`` if the value is absent or unparseable, which means
-        "no usable hint, fall back to the configured backoff".
-
-    A malformed header is deliberately not an error: a server sending
-    ``Retry-After: soon`` should degrade to normal backoff, not break the
-    caller's request.
+    Never raises because of the response object. A real ``requests.Response`` always has
+    ``.headers``, but this library is handed test doubles and duck-typed fakes, and crashing
+    on one would be a worse failure than missing a hint.
     """
-    if not isinstance(value, str):
+    headers = getattr(response, "headers", None)
+    if headers is None or not hasattr(headers, "get"):
         return None
-    raw = value.strip()
-    if not raw:
-        return None
-
-    # delay-seconds. RFC says integer; some servers send a float, so accept both
-    # and let the caller benefit rather than punishing them for a lax server.
-    try:
-        seconds = float(raw)
-    except ValueError:
-        pass
-    else:
-        if seconds != seconds or seconds in (float("inf"), float("-inf")):  # NaN / inf
-            return None
-        return max(0.0, seconds)
-
-    # HTTP-date
-    try:
-        when = parsedate_to_datetime(raw)
-    except (TypeError, ValueError):
-        return None
-    if when is None:  # older Pythons returned None instead of raising
-        return None
-    if when.tzinfo is None:  # obsolete formats may omit the zone; RFC says GMT
-        when = when.replace(tzinfo=timezone.utc)
-
-    reference = now or datetime.now(timezone.utc)
-    if reference.tzinfo is None:
-        reference = reference.replace(tzinfo=timezone.utc)
-    return max(0.0, (when - reference).total_seconds())
+    raw = headers.get("Retry-After")
+    return raw if isinstance(raw, str) else None
 
 
 @dataclass
@@ -119,12 +77,7 @@ class RetryConfig:
 
         Returns 0.0 for attempt 0 (before the first request).
         """
-        if attempt <= 0:
-            return 0.0
-        raw = min(self.backoff_base * (self.backoff_factor ** (attempt - 1)), self.backoff_max)
-        if self.jitter:
-            raw = raw * (0.5 + random.random() * 0.5)
-        return raw
+        return backoff_delay(self, attempt)
 
     def wait_before_retry(
         self,
@@ -158,18 +111,4 @@ class RetryConfig:
         fail the job, or wait. Raise ``retry_after_max`` if blocking is what
         you want.
         """
-        if response is not None and self.respect_retry_after:
-            # Never raise out of the retry path because of the response object. A real
-            # ``requests.Response`` always has ``.headers``, but this library is handed
-            # test doubles and duck-typed fakes, and crashing on one would be a worse
-            # failure than missing a hint.
-            headers = getattr(response, "headers", None)
-            raw: object = None
-            if headers is not None and hasattr(headers, "get"):
-                raw = headers.get("Retry-After")
-            hinted = parse_retry_after(raw)
-            if hinted is not None:
-                if hinted > self.retry_after_max:
-                    return None
-                return hinted
-        return self.wait_for_attempt(attempt)
+        return retry_delay(self, attempt, retry_after_header(response))
