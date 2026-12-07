@@ -135,8 +135,7 @@ def backoff_delay(settings: RetrySettings, attempt: int) -> float:
     if settings.backoff_base == 0:
         return 0.0
     try:
-        raw = min(settings.backoff_base * float(settings.backoff_factor ** (attempt - 1)),
-                  settings.backoff_max)
+        raw = min(settings.backoff_base * float(settings.backoff_factor ** (attempt - 1)), settings.backoff_max)
     except OverflowError:
         raw = settings.backoff_max
     if settings.jitter:
