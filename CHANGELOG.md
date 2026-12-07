@@ -7,6 +7,11 @@ change it with a documented migration.
 
 ## Unreleased
 
+### Fixed
+- A very large retry attempt number (for example `RetryConfig.wait_for_attempt(1100)` with the
+  default factor of 2) raised `OverflowError` instead of waiting `backoff_max`. The backoff now
+  caps at `backoff_max` whatever the attempt number.
+
 ### Changed
 - Internal: the retry decisions (retry or not, how long to wait, when to stop) moved out of
   `ResilientSession` into `requests_resilient.core`, an engine that performs no I/O and imports

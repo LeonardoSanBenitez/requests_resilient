@@ -128,11 +128,17 @@ def backoff_delay(settings: RetrySettings, attempt: int) -> float:
     """Seconds to wait before retry number ``attempt`` (1-indexed); 0.0 for ``attempt <= 0``.
 
     ``min(base * factor ** (attempt - 1), max)``, then, with jitter, scaled by a uniform
-    factor in [0.5, 1.0).
+    factor in [0.5, 1.0). A growth too large for a float is the cap, never an error.
     """
     if attempt <= 0:
         return 0.0
-    raw = min(settings.backoff_base * (settings.backoff_factor ** (attempt - 1)), settings.backoff_max)
+    if settings.backoff_base == 0:
+        return 0.0
+    try:
+        raw = min(settings.backoff_base * float(settings.backoff_factor ** (attempt - 1)),
+                  settings.backoff_max)
+    except OverflowError:
+        raw = settings.backoff_max
     if settings.jitter:
         raw = raw * (0.5 + random.random() * 0.5)
     return raw

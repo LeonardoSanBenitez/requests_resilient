@@ -18,6 +18,7 @@ from requests_resilient.core import (
     RetryEngine,
     Sleep,
     Stop,
+    backoff_delay,
 )
 from requests_resilient.retry import RetryConfig
 
@@ -131,3 +132,15 @@ class TestEngine:
         e = RetryEngine(c, "GET")
         c.backoff_base = 3.0
         assert e.observe(E500) == Sleep(3.0, Reason.BACKOFF)
+
+
+@pytest.mark.parametrize("factor", [2.0, 2, 10.0])
+@pytest.mark.parametrize("attempt", [64, 1100, 10**6])
+def test_backoff_delay_reaches_the_cap_without_overflow(factor: float, attempt: int) -> None:
+    settings = RetryConfig(backoff_base=0.5, backoff_factor=factor, backoff_max=30.0, jitter=False)
+    assert backoff_delay(settings, attempt) == 30.0
+
+
+def test_backoff_delay_with_zero_base_stays_zero_at_large_attempts() -> None:
+    settings = RetryConfig(backoff_base=0.0, backoff_factor=2.0, backoff_max=30.0, jitter=False)
+    assert backoff_delay(settings, 1100) == 0.0
