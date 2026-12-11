@@ -10,7 +10,9 @@ it cannot do, report what happened, repeat::
     while not isinstance(decision, Stop):
         if isinstance(decision, Sleep):
             sleep(decision.seconds)
-        outcome = ...  # perform one attempt, describe it as an Outcome
+            decision = engine.resume()  # re-reads the clock: the sleep may have overrun
+            continue
+        outcome = ...  # one attempt, limited by decision.timeout, described as an Outcome
         decision = engine.observe(outcome)
     # decision.reason says why it stopped; the adapter returns or raises accordingly
 
@@ -21,6 +23,8 @@ from __future__ import annotations
 
 import enum
 import random
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -67,6 +71,7 @@ class Reason(enum.Enum):
     ERROR_NOT_RETRYABLE = "error_not_retryable"  # connection error that may not be retried
     ATTEMPTS = "attempts"  # every allowed attempt has been made
     RETRY_AFTER_TOO_LONG = "retry_after_too_long"  # the server asked for more than retry_after_max
+    DEADLINE = "deadline"  # another attempt would not fit in what is left of the deadline
 
 
 @dataclass(frozen=True)
@@ -90,7 +95,13 @@ class Outcome:
 
 @dataclass(frozen=True)
 class Proceed:
-    """Make the next attempt now."""
+    """Make the next attempt now.
+
+    ``timeout`` is the time left before the deadline, in seconds, which the adapter uses as the
+    attempt's timeout; ``None`` when there is no deadline.
+    """
+
+    timeout: float | None = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +133,8 @@ class RetrySettings(Protocol):
     retry_on_exception: bool
     respect_retry_after: bool
     retry_after_max: float
+    deadline: float | None
+    min_attempt_seconds: float
 
 
 def backoff_delay(settings: RetrySettings, attempt: int) -> float:
@@ -220,28 +233,73 @@ class RetryEngine:
     """Decides, attempt by attempt, whether one request is retried and after how long.
 
     One engine serves one logical request. It reads ``settings`` at each decision, holds the
-    attempt count and the ``Retry-After`` hint between attempts, and never performs I/O.
+    attempt count and the ``Retry-After`` hint between attempts, and never performs I/O. It reads
+    the clock, but never sleeps.
+
+    The deadline (``settings.deadline``) starts when the engine is made and is fixed from then
+    on. It never shortens a wait: when a wait would leave less than
+    ``settings.min_attempt_seconds`` for the next attempt, the engine stops instead.
 
     Args:
         settings: retry parameters (a ``RetryConfig``, or anything with the same fields).
         method: the HTTP method, any case.
-        retry_non_idempotent: also retry POST and PATCH (``ResilientSession(retry_on_post=True)``).
+        retry_non_idempotent: also retry POST and PATCH (``ResilientSession(retry_on_post=True)``),
+            whether or not the server could tell a repeat apart. Unsafe; kept for compatibility.
+        has_idempotency_key: the request carries an idempotency key, so the server can recognise
+            a repeat and the request may be retried whatever its method.
+        clock: seconds from any fixed point, never going backwards; injectable for tests.
     """
 
-    def __init__(self, settings: RetrySettings, method: str, retry_non_idempotent: bool = False) -> None:
+    def __init__(
+        self,
+        settings: RetrySettings,
+        method: str,
+        retry_non_idempotent: bool = False,
+        *,
+        has_idempotency_key: bool = False,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.settings = settings
         self.method = method.upper()
-        self.repeatable = self.method in IDEMPOTENT_METHODS or (retry_non_idempotent and self.method in OPT_IN_METHODS)
+        self.repeatable = self.method in IDEMPOTENT_METHODS or has_idempotency_key or (retry_non_idempotent and self.method in OPT_IN_METHODS)
         self.attempts = 0
+        self._clock = clock
+        self._deadline_at: float | None = None
+        if settings.deadline is not None:
+            self._deadline_at = clock() + settings.deadline
         # The Retry-After of the most recent attempt. Cleared by a connection error: a stale
         # header from an earlier response must not steer the wait after a failure.
         self._hint: str | None = None
 
+    def remaining(self) -> float | None:
+        """Seconds left before the deadline (negative once past it), or ``None`` without one."""
+        if self._deadline_at is None:
+            return None
+        return self._deadline_at - self._clock()
+
     def begin(self) -> Proceed | Stop:
-        """The first decision: attempt now, or not at all when no attempt is allowed."""
+        """The first decision: attempt now, or not at all when no attempt is allowed.
+
+        The first attempt always gets whatever is left of the deadline, however little: there
+        is nothing yet to hand back instead.
+        """
         if self.settings.max_retries <= 0:
             return Stop(Reason.ATTEMPTS)
-        return Proceed()
+        return Proceed(timeout=self.remaining())
+
+    def resume(self) -> Proceed | Stop:
+        """The decision after a ``Sleep`` has been served: attempt now, with what is left.
+
+        Stops with ``DEADLINE`` when the sleep overran so far that less than the floor remains.
+        """
+        left = self.remaining()
+        if left is not None and not self._fits(left):
+            return Stop(Reason.DEADLINE)
+        return Proceed(timeout=left)
+
+    def _fits(self, left: float) -> bool:
+        """Whether an attempt that starts with ``left`` seconds remaining is worth making."""
+        return left > 0 and left >= self.settings.min_attempt_seconds
 
     def observe(self, outcome: Outcome) -> Sleep | Stop:
         """Record one attempt's outcome and decide what happens next."""
@@ -262,4 +320,7 @@ class RetryEngine:
         wait = retry_delay(self.settings, self.attempts, self._hint)
         if wait is None:
             return Stop(Reason.RETRY_AFTER_TOO_LONG)
+        left = self.remaining()
+        if left is not None and not self._fits(left - wait):
+            return Stop(Reason.DEADLINE)
         return Sleep(wait, Reason.RETRY_AFTER if hinted else Reason.BACKOFF)

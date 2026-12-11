@@ -57,6 +57,15 @@ class RetryConfig:
                           willing to wait. If a server asks for longer, the
                           response is handed back to the caller instead of
                           blocking. See :meth:`wait_before_retry`.
+        deadline:         The most time, in seconds, one request may take, attempts and
+                          waits together; ``None`` (default) for no limit. Each attempt's
+                          timeout is what is left, capped by any ``timeout`` you pass, and no
+                          wait is started that would end past it. ``requests`` has no total
+                          timeout per attempt (its ``timeout`` limits connecting and each wait
+                          for bytes), so a server that trickles a body slowly can keep one
+                          attempt running past the deadline; no retry starts after it.
+        min_attempt_seconds: The least time left that is worth an attempt. A retry that
+                          would start with less is not made. The default, 0.05, is a guess.
     """
 
     max_retries: int = 3
@@ -68,6 +77,15 @@ class RetryConfig:
     retry_on_exception: bool = True
     respect_retry_after: bool = True
     retry_after_max: float = 120.0
+    deadline: float | None = None
+    min_attempt_seconds: float = 0.05
+
+    def __post_init__(self) -> None:
+        # Written as "not (x > 0)" so that NaN, which compares false with everything, fails too.
+        if self.deadline is not None and not self.deadline > 0:
+            raise ValueError(f"deadline must be None or a positive number of seconds, got {self.deadline!r}")
+        if not self.min_attempt_seconds >= 0:
+            raise ValueError(f"min_attempt_seconds must be zero or more, got {self.min_attempt_seconds!r}")
 
     def wait_for_attempt(self, attempt: int) -> float:
         """Compute the wait time (seconds) before the given attempt number.
