@@ -5,6 +5,17 @@ This project follows [Semantic Versioning](https://semver.org/): patch releases 
 minor releases add to the public API without changing what already exists, and major releases may
 change it with a documented migration.
 
+## Unreleased
+
+### Added
+- Events and hooks: `RetryConfig(hooks=(...))` takes callables that receive an `AttemptEvent`
+  after every attempt (its duration, its status or error, what was decided next and the wait)
+  and a `RequestEvent` when a request ends (attempts, total duration, the reason it stopped).
+  Field names follow OpenTelemetry's HTTP conventions. `LoggingHook` writes one `key=value`
+  line per event. A hook that raises is reported once and never breaks the request; with no
+  hooks no event is built. Works for `requests` and both httpx transports. See
+  `docs/design/0007-events-and-hooks.md`.
+
 ## 0.6.0 - 2026-12-11
 
 ### Added

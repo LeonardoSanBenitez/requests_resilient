@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 import requests
 
-from requests_resilient.core import CircuitBreaker, RetryBudget, backoff_delay, parse_retry_after, retry_delay
+from requests_resilient.core import CircuitBreaker, Event, RetryBudget, backoff_delay, parse_retry_after, retry_delay
 
 __all__ = ["RetryConfig", "parse_retry_after", "retry_after_header"]
 
@@ -93,6 +93,9 @@ class RetryConfig:
         circuit_breaker:  A :class:`CircuitBreaker` per destination: after enough recent
                           failures it refuses requests for a while, then lets a few probes
                           through. ``None`` (default) for no breaker, until 1.0.
+        hooks:            Callables given an ``AttemptEvent`` after every attempt and a
+                          ``RequestEvent`` when a request ends (see ``LoggingHook``). A hook
+                          that raises is reported once and never breaks the request.
     """
 
     max_retries: int = 3
@@ -110,6 +113,7 @@ class RetryConfig:
     throttle_backoff_base: float | None = None
     retry_budget: RetryBudget | None = None
     circuit_breaker: CircuitBreaker | None = None
+    hooks: Sequence[Callable[[Event], None]] = ()
 
     def __post_init__(self) -> None:
         if self.throttle_backoff_base is not None and not self.throttle_backoff_base >= 0:

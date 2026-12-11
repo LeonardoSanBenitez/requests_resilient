@@ -15,13 +15,14 @@ Quick start::
     resp = session.get("https://api.example.com/v1/items")
 """
 
-from requests_resilient.core import CircuitBreaker, RetryBudget
+from requests_resilient.core import AttemptEvent, CircuitBreaker, RequestEvent, RetryBudget
 from requests_resilient.errors import (
     CircuitOpenError,
     DeadlineExceededError,
     MaxRetriesExceededError,
     RetryBudgetExhaustedError,
 )
+from requests_resilient.hooks import LoggingHook
 from requests_resilient.retry import RetryConfig, parse_retry_after
 from requests_resilient.session import ResilientSession
 from requests_resilient.synchronous import (
@@ -42,6 +43,9 @@ __all__ = [
     "RetryConfig",
     "RetryBudget",
     "CircuitBreaker",
+    "AttemptEvent",
+    "RequestEvent",
+    "LoggingHook",
     "parse_retry_after",
     # Errors
     "MaxRetriesExceededError",
