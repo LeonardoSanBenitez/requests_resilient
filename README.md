@@ -138,6 +138,30 @@ RetryConfig(backoff_base=0.05, throttle_backoff_base=1.0)
 Vendor fields such as `X-RateLimit-Reset` are not read: their meanings differ by vendor (an
 epoch time at one, a duration at another), and a wrong guess is a very long wait or none.
 
+## A retry budget: retries that cannot multiply an outage
+
+Each request retrying three times is reasonable. Every request retrying three times while a
+server is down triples the load on it at the worst moment. A retry budget limits retries across
+requests:
+
+```python
+from requests_resilient import ResilientSession, RetryBudget, RetryConfig
+
+session = ResilientSession(retry_config=RetryConfig(retry_budget=RetryBudget()))
+```
+
+Per destination (scheme, host and port), retries may add up to `ratio` (20%) of the requests
+of the last `window` (10) seconds, plus `reserve_per_second` (10) retries a second, so a client
+that makes few requests can always retry. Within any 10 whole seconds (budgets count in
+one-second steps), attempts are at most
+`1.2 * requests + 100`. A refused retry returns the last response, or raises
+`RetryBudgetExhaustedError` (a `MaxRetriesExceededError`) if there was none.
+
+To see what a budget would do before enforcing it, use `RetryBudget(mode="shadow")`: nothing
+is refused, and a warning is logged, at most once per window for each destination, when a
+retry would have been. The budget is off by default until 1.0, so that upgrading changes
+nothing.
+
 ## Asynchronous requests
 
 **Removed in v0.3.0.** There is no `async_get`. For async HTTP with retry, use `httpx` with

@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import base64
 import enum
+import math
 import random
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -45,6 +47,9 @@ __all__ = [
     "backoff_delay",
     "parse_retry_after",
     "retry_delay",
+    "BudgetState",
+    "RetryBudget",
+    "SlidingWindow",
     "RateLimitHint",
     "parse_structured_list",
     "ratelimit_hint",
@@ -77,6 +82,7 @@ class Reason(enum.Enum):
     ERROR_NOT_RETRYABLE = "error_not_retryable"  # connection error that may not be retried
     ATTEMPTS = "attempts"  # every allowed attempt has been made
     RETRY_AFTER_TOO_LONG = "retry_after_too_long"  # the server asked for more than retry_after_max
+    BUDGET = "budget"  # the retry budget for this destination is spent (design 0004)
     DEADLINE = "deadline"  # another attempt would not fit in what is left of the deadline
 
 
@@ -473,6 +479,121 @@ def ratelimit_hint(value: object) -> RateLimitHint:
     return RateLimitHint(spent=spent, wait=float(max(windows)) if windows else None)
 
 
+class SlidingWindow:
+    """Counters over the last ``seconds`` seconds, in one-second buckets (design 0004).
+
+    Adding and reading are O(1): each bucket is subtracted from the running totals when it
+    leaves the window, so nothing is stored per event. The current bucket is the second of
+    ``clock()``; a clock that goes backwards keeps counting in the current bucket. Not
+    thread-safe on its own: ``BudgetState`` holds the lock.
+    """
+
+    def __init__(self, seconds: int, fields: tuple[str, ...], clock: Callable[[], float]) -> None:
+        if seconds < 1:
+            raise ValueError(f"a window is at least one second, got {seconds!r}")
+        self.seconds = seconds
+        self._clock = clock
+        self._index = {name: i for i, name in enumerate(fields)}
+        self._buckets = [[0] * len(fields) for _ in range(seconds)]
+        self._totals = [0] * len(fields)
+        self._head = math.floor(clock())  # the second the newest bucket belongs to
+
+    def _advance(self) -> None:
+        now = math.floor(self._clock())
+        if now <= self._head:
+            return
+        steps = min(now - self._head, self.seconds)
+        for second in range(now - steps + 1, now + 1):
+            bucket = self._buckets[second % self.seconds]
+            for i, value in enumerate(bucket):
+                self._totals[i] -= value
+                bucket[i] = 0
+        self._head = now
+
+    def add(self, field: str, n: int = 1) -> None:
+        i = self._index[field]
+        self._advance()
+        self._buckets[self._head % self.seconds][i] += n
+        self._totals[i] += n
+
+    def total(self, field: str) -> int:
+        i = self._index[field]
+        self._advance()
+        return self._totals[i]
+
+
+@dataclass(frozen=True)
+class RetryBudget:
+    """How many retries a client may add, shared across requests to one destination (design 0004).
+
+    Retries may add up to ``ratio`` of the requests made in the last ``window`` seconds, plus
+    ``reserve_per_second`` retries per second, so that a client making few requests can always
+    retry. The defaults are Finagle's. ``mode="shadow"`` decides but never refuses, and the
+    session logs what an enforced budget would have refused.
+    """
+
+    ratio: float = 0.2
+    reserve_per_second: float = 10.0
+    window: int = 10
+    mode: str = "enforce"
+
+    def __post_init__(self) -> None:
+        if not self.ratio >= 0:
+            raise ValueError(f"ratio must be zero or more, got {self.ratio!r}")
+        if not self.reserve_per_second >= 0:
+            raise ValueError(f"reserve_per_second must be zero or more, got {self.reserve_per_second!r}")
+        if not (isinstance(self.window, int) and self.window >= 1):
+            raise ValueError(f"window must be a whole number of seconds, at least 1, got {self.window!r}")
+        if self.mode not in ("enforce", "shadow"):
+            raise ValueError(f"mode must be 'enforce' or 'shadow', got {self.mode!r}")
+
+
+class BudgetState:
+    """The counters of one ``RetryBudget`` for one destination. Thread-safe."""
+
+    def __init__(self, policy: RetryBudget, clock: Callable[[], float] | None = None) -> None:
+        self.policy = policy
+        self._clock = clock if clock is not None else time.monotonic
+        self._window = SlidingWindow(policy.window, ("requests", "retries"), self._clock)
+        self._lock = threading.Lock()
+        self._shadow_refusals = 0
+        self._last_activity = self._clock()
+
+    def record_request(self) -> None:
+        with self._lock:
+            self._window.add("requests")
+            self._last_activity = self._clock()
+
+    def try_spend(self) -> bool:
+        """Record a retry if the budget allows one, in one locked step; whether it was allowed.
+
+        In shadow mode always ``True``: a refusal is counted, and no retry is recorded for it,
+        so the counters keep showing what an enforced budget would hold.
+        """
+        with self._lock:
+            self._last_activity = self._clock()
+            p = self.policy
+            allowed = p.reserve_per_second * p.window + p.ratio * self._window.total("requests")
+            if self._window.total("retries") + 1 <= allowed:  # at most `allowed` after spending
+                self._window.add("retries")
+                return True
+            if p.mode == "shadow":
+                self._shadow_refusals += 1
+                return True
+            return False
+
+    def take_shadow_refusals(self) -> int:
+        """Refusals not enforced since the last call (for the session's log)."""
+        with self._lock:
+            n, self._shadow_refusals = self._shadow_refusals, 0
+            return n
+
+    def idle(self) -> bool:
+        """No activity for a whole window: nothing in the counters is worth keeping."""
+        with self._lock:
+            return self._clock() - self._last_activity >= self.policy.window
+
+
 class RetryEngine:
     """Decides, attempt by attempt, whether one request is retried and after how long.
 
@@ -491,6 +612,7 @@ class RetryEngine:
             whether or not the server could tell a repeat apart. Unsafe; kept for compatibility.
         has_idempotency_key: the request carries an idempotency key, so the server can recognise
             a repeat and the request may be retried whatever its method.
+        budget: the retry budget of this request's destination; asked last, before a wait.
         clock: seconds from any fixed point, never going backwards; ``time.monotonic`` (looked up
             when the engine is made) by default. Injectable for tests.
     """
@@ -503,12 +625,14 @@ class RetryEngine:
         *,
         has_idempotency_key: bool = False,
         clock: Callable[[], float] | None = None,
+        budget: BudgetState | None = None,
     ) -> None:
         self.settings = settings
         self.method = method.upper()
         self.repeatable = self.method in IDEMPOTENT_METHODS or has_idempotency_key or (retry_non_idempotent and self.method in OPT_IN_METHODS)
         self.attempts = 0
         self._clock = clock if clock is not None else time.monotonic
+        self._budget = budget
         self._deadline_at: float | None = None
         if settings.deadline is not None:
             self._deadline_at = self._clock() + settings.deadline
@@ -533,6 +657,8 @@ class RetryEngine:
         """
         if self.settings.max_retries <= 0:
             return Stop(Reason.ATTEMPTS)
+        if self._budget is not None:
+            self._budget.record_request()
         return Proceed(timeout=self.remaining())
 
     def resume(self) -> Proceed | Stop:
@@ -577,6 +703,8 @@ class RetryEngine:
         left = self.remaining()
         if left is not None and not self._fits(left - wait):
             return Stop(Reason.DEADLINE)
+        if self._budget is not None and not self._budget.try_spend():
+            return Stop(Reason.BUDGET)
         return Sleep(wait, reason)
 
     def _server_wait(self) -> tuple[float | None, Reason]:

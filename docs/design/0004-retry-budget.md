@@ -52,7 +52,8 @@ Why this shape rather than the others:
   load too. The split from 0003 makes a cost per kind a one-line change later, if evidence asks
   for it.
 
-What it guarantees, stated so a test can check it: over any `window` seconds, attempts sent are
+What it guarantees, stated so a test can check it: within any `window` whole seconds (the
+buckets are one second), attempts sent are
 at most `(1 + ratio) * requests + reserve_per_second * window`. In a total outage with a high
 request rate, the client's load on the server is at most 1.2 times its request rate, where
 today it is up to `max_retries` times.
