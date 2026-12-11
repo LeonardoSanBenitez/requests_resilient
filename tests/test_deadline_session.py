@@ -154,7 +154,7 @@ class TestDeadline:
             s.get(URL)
         assert isinstance(info.value, MaxRetriesExceededError)
         assert info.value.last_exception is boom
-        assert "10" in str(info.value) and "api.example.com" in str(info.value)
+        assert str(info.value) == f"GET {URL} did not complete within the 10.0s deadline (2 attempts)"
         assert len(rec.sent) == 2
 
     def test_a_timeout_spent_against_the_deadline_is_not_retried(self, fake_time: FakeTime) -> None:
