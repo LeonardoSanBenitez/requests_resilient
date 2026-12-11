@@ -30,6 +30,7 @@ from requests_resilient.errors import (
     MaxRetriesExceededError,
     RetryBudgetExhaustedError,
 )
+from requests_resilient.hooks import fan_out
 from requests_resilient.retry import RetryConfig, ratelimit_header, retry_after_header
 
 logger = logging.getLogger(__name__)
@@ -319,7 +320,16 @@ class ResilientSession(requests.Session):
         safe_url = redact_url(url_str)  # the only form of the URL that may be logged
         kwargs, has_key = self._with_idempotency_key(upper, kwargs)
         budget = self._budget_for(url_str)
-        engine = RetryEngine(cfg, upper, retry_non_idempotent=self.retry_on_post, has_idempotency_key=has_key, budget=budget, breaker=breaker)
+        engine = RetryEngine(
+            cfg,
+            upper,
+            retry_non_idempotent=self.retry_on_post,
+            has_idempotency_key=has_key,
+            budget=budget,
+            breaker=breaker,
+            on_event=fan_out(cfg.hooks),
+            destination=destination(url_str),
+        )
         # Without a deadline the call reaching requests is exactly the caller's, timeout included.
         callers_timeout = kwargs.get("timeout")
         others = {k: v for k, v in kwargs.items() if k != "timeout"}

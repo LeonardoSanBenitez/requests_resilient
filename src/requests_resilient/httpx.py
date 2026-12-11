@@ -41,6 +41,7 @@ from requests_resilient.core import (
     Stop,
 )
 from requests_resilient.errors import CircuitOpenError
+from requests_resilient.hooks import fan_out
 from requests_resilient.retry import RetryConfig, ratelimit_header, retry_after_header
 from requests_resilient.session import DEFAULT_IDEMPOTENCY_HEADER, destination
 
@@ -126,6 +127,8 @@ class _Policy:
             has_idempotency_key=has_key,
             budget=budget,
             breaker=breaker,
+            on_event=fan_out(self.retry_config.hooks),
+            destination=key,
         )
         if not isinstance(request.stream, httpx.ByteStream):
             engine.repeatable = False  # a streaming upload cannot be sent twice

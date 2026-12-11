@@ -188,6 +188,32 @@ as failures too. Each state change is logged at WARNING.
 As with the budget, `CircuitBreaker(mode="shadow")` refuses nothing and logs what it would do,
 and the breaker is off by default until 1.0.
 
+## Why did that request take nine seconds?
+
+Give `RetryConfig` hooks, and every attempt and every request reports itself:
+
+```python
+import logging
+from requests_resilient import LoggingHook, ResilientSession, RetryConfig
+
+logging.basicConfig(level=logging.INFO)
+session = ResilientSession(retry_config=RetryConfig(hooks=(LoggingHook(),)))
+```
+
+```text
+attempt request=3f2a9c1e n=1 GET https://api.example.com:443 status=503 duration=0.500s decision=retry_after wait=2.000s
+attempt request=3f2a9c1e n=2 GET https://api.example.com:443 error=connection duration=1.000s decision=backoff wait=2.000s
+attempt request=3f2a9c1e n=3 GET https://api.example.com:443 status=200 duration=0.300s decision=accepted
+request request=3f2a9c1e GET https://api.example.com:443 attempts=3 duration=5.800s reason=accepted status=200
+```
+
+A hook is any callable taking one event: `AttemptEvent` (duration, status or error, the
+decision and the wait) or `RequestEvent` (attempts, total duration, the reason it stopped).
+The attempts' durations and waits add up to the request's duration, so the events alone
+explain where the time went. Field names follow OpenTelemetry's HTTP conventions
+(`server_address`, `status_code`, `resend_count`). Hooks run synchronously on the request's
+thread; a hook that raises is reported once and never breaks the request.
+
 ## httpx, sync and async
 
 The same policy drives httpx through a transport (`pip install requests_resilient[httpx]`):

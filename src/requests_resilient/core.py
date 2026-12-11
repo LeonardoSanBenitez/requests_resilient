@@ -27,6 +27,7 @@ import math
 import random
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -54,6 +55,9 @@ __all__ = [
     "CallResult",
     "CircuitBreaker",
     "Permit",
+    "AttemptEvent",
+    "RequestEvent",
+    "Event",
     "RateLimitHint",
     "parse_structured_list",
     "ratelimit_hint",
@@ -796,6 +800,55 @@ class BreakerState:
             return self._state == "closed" and now - self._last_activity >= self.policy.window
 
 
+@dataclass(frozen=True)
+class AttemptEvent:
+    """One attempt and what the engine decided after it (design 0007).
+
+    ``decision`` is the reason of the wait (``BACKOFF``, ``RETRY_AFTER``, ...) when ``wait`` is
+    set, and the reason for stopping otherwise. Exactly one of ``status_code`` and ``error`` is set.
+    """
+
+    request_id: str
+    attempt: int
+    method: str
+    scheme: str
+    server_address: str
+    server_port: int | None
+    duration: float
+    status_code: int | None
+    error: ErrorKind | None
+    decision: Reason
+    wait: float | None
+
+
+@dataclass(frozen=True)
+class RequestEvent:
+    """One logical request, when the engine stops it (design 0007).
+
+    ``attempts`` is 0 when it was refused before any attempt (an open circuit). ``duration``
+    covers attempts and waits. ``status_code`` / ``error`` describe the last attempt, if any.
+    """
+
+    request_id: str
+    method: str
+    scheme: str
+    server_address: str
+    server_port: int | None
+    attempts: int
+    duration: float
+    reason: Reason
+    status_code: int | None
+    error: ErrorKind | None
+
+    @property
+    def resend_count(self) -> int:
+        """Attempts after the first: OpenTelemetry's ``http.request.resend_count``."""
+        return max(0, self.attempts - 1)
+
+
+Event = AttemptEvent | RequestEvent
+
+
 class RetryEngine:
     """Decides, attempt by attempt, whether one request is retried and after how long.
 
@@ -816,6 +869,8 @@ class RetryEngine:
             a repeat and the request may be retried whatever its method.
         budget: the retry budget of this request's destination; asked last, before a wait.
         breaker: the circuit breaker of this request's destination; asked before every attempt.
+        on_event: called with an ``AttemptEvent`` after each attempt and a ``RequestEvent`` when
+            the engine stops (design 0007); ``destination`` is ``(scheme, host, port)`` for them.
         clock: seconds from any fixed point, never going backwards; ``time.monotonic`` (looked up
             when the engine is made) by default. Injectable for tests.
     """
@@ -830,6 +885,8 @@ class RetryEngine:
         clock: Callable[[], float] | None = None,
         budget: BudgetState | None = None,
         breaker: BreakerState | None = None,
+        on_event: Callable[[Event], None] | None = None,
+        destination: tuple[str, str, int | None] = ("", "", None),
     ) -> None:
         self.settings = settings
         self.method = method.upper()
@@ -840,6 +897,11 @@ class RetryEngine:
         self._breaker = breaker
         self._permit: Permit | None = None  # the breaker's leave for the attempt in flight
         self._attempt_started = 0.0
+        self._on_event = on_event
+        self._destination = destination
+        self._started = self._clock()
+        self._request_id = uuid.uuid4().hex if on_event is not None else ""
+        self._last: Outcome | None = None
         self._deadline_at: float | None = None
         if settings.deadline is not None:
             self._deadline_at = self._clock() + settings.deadline
@@ -856,7 +918,7 @@ class RetryEngine:
             return None
         return self._deadline_at - self._clock()
 
-    def begin(self) -> Proceed | Stop:
+    def _begin(self) -> Proceed | Stop:
         """The first decision: attempt now, or not at all when no attempt is allowed.
 
         The first attempt always gets whatever is left of the deadline, however little: there
@@ -870,7 +932,7 @@ class RetryEngine:
             self._budget.record_request()
         return Proceed(timeout=self.remaining())
 
-    def resume(self) -> Proceed | Stop:
+    def _resume(self) -> Proceed | Stop:
         """The decision after a ``Sleep`` has been served: attempt now, with what is left.
 
         Stops with ``DEADLINE`` when the sleep overran so far that less than the floor remains.
@@ -881,6 +943,66 @@ class RetryEngine:
         if not self._permit_attempt():
             return Stop(Reason.CIRCUIT_OPEN)
         return Proceed(timeout=self.remaining())
+
+    def begin(self) -> Proceed | Stop:
+        """The first decision: attempt now, or not at all (see ``_begin``)."""
+        decision = self._begin()
+        if isinstance(decision, Stop):
+            self._emit_request(decision.reason)
+        return decision
+
+    def resume(self) -> Proceed | Stop:
+        """The decision after a ``Sleep`` was served (see ``_resume``)."""
+        decision = self._resume()
+        if isinstance(decision, Stop):
+            self._emit_request(decision.reason)
+        return decision
+
+    def observe(self, outcome: Outcome) -> Sleep | Stop:
+        """Record one attempt's outcome and decide what happens next (see ``_observe``)."""
+        duration = self._clock() - self._attempt_started
+        decision = self._observe(outcome)
+        self._last = outcome
+        if self._on_event is not None:
+            scheme, host, port = self._destination
+            self._on_event(
+                AttemptEvent(
+                    request_id=self._request_id,
+                    attempt=self.attempts,
+                    method=self.method,
+                    scheme=scheme,
+                    server_address=host,
+                    server_port=port,
+                    duration=duration,
+                    status_code=outcome.status,
+                    error=outcome.error,
+                    decision=decision.reason,
+                    wait=decision.seconds if isinstance(decision, Sleep) else None,
+                )
+            )
+        if isinstance(decision, Stop):
+            self._emit_request(decision.reason)
+        return decision
+
+    def _emit_request(self, reason: Reason) -> None:
+        if self._on_event is None:
+            return
+        scheme, host, port = self._destination
+        last = self._last
+        self._on_event(
+            RequestEvent(
+                request_id=self._request_id,
+                method=self.method,
+                scheme=scheme,
+                server_address=host,
+                server_port=port,
+                attempts=self.attempts,
+                duration=self._clock() - self._started,
+                reason=reason,
+                status_code=last.status if last is not None else None,
+                error=last.error if last is not None else None,
+            )
+        )
 
     def _permit_attempt(self) -> bool:
         """Ask the breaker for leave to make an attempt now; start timing it."""
@@ -909,7 +1031,7 @@ class RetryEngine:
         """Whether an attempt that starts with ``left`` seconds remaining is worth making."""
         return left > 0 and left >= self.settings.min_attempt_seconds
 
-    def observe(self, outcome: Outcome) -> Sleep | Stop:
+    def _observe(self, outcome: Outcome) -> Sleep | Stop:
         """Record one attempt's outcome and decide what happens next."""
         self.attempts += 1
         self._report(outcome)
