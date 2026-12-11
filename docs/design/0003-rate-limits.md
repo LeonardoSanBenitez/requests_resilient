@@ -76,18 +76,21 @@ other than with `Retry-After`, is not heard.
 - **Caps**: the hint is a server-named wait, so the rules for `Retry-After` apply unchanged: no
   jitter, and above `retry_after_max` the response is handed back (`RETRY_AFTER_TOO_LONG`;
   the name stays, documented as covering both); then the deadline of 0002.
-- `RetryConfig.respect_ratelimit: bool = True`. This is a change in behaviour for a server that
-  sends a spent `RateLimit` on a retryable response without `Retry-After`: today it gets the
-  backoff, after this the window it named. That is the server's answer being heard, as
-  `Retry-After` was in 0.3.1, and the changelog says so under "Changed".
+- `RetryConfig.respect_ratelimit: bool = False` until 1.0, then `True`. Hearing the window by
+  default would change what an existing caller gets from a server that sends a spent
+  `RateLimit` on a retryable response without `Retry-After` (today the backoff, then the window),
+  and the published versioning rule says a minor release adds without changing what exists. The
+  rule is kept even for an edge case: a promise with exceptions is not one. (An earlier version
+  of this design chose `True`, arguing that a server's answer being heard is a fix; it is
+  also a change, and the rule does not distinguish.) The flip is listed for 1.0.
 - Vendor `X-RateLimit-*` fields are not read. Their meanings differ by vendor and a wrong guess
   is a wait of fifty years or zero seconds. Reading them belongs to a user hook, if anyone asks.
 
 ## What changes for a user who changes nothing
 
-Only the case above: a retryable response with a spent `RateLimit` quota and no `Retry-After`
-waits the window instead of the backoff. Every characterization test passes unchanged (none sends
-`RateLimit`).
+Nothing: `respect_ratelimit=False` and `throttle_backoff_base=None` reproduce today's waits.
+The engine reports `Reason.THROTTLED` instead of `BACKOFF` for a 429, which changes no wait and
+lives in the provisional `core` module. Every characterization test passes unchanged.
 
 ## Tests that decide it is done
 

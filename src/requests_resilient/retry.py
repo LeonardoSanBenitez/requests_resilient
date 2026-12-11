@@ -76,11 +76,13 @@ class RetryConfig:
                           attempt running past the deadline; no retry starts after it.
         min_attempt_seconds: The least time left that is worth an attempt. A retry that
                           would start with less is not made. The default, 0.05, is a guess.
-        respect_ratelimit: If True (default), a retryable response whose IETF ``RateLimit``
+        respect_ratelimit: If True, a retryable response whose IETF ``RateLimit``
                           field shows a spent quota (``a=0``, or ``r=0`` in older drafts) waits
                           that quota's window (``w``, or ``t``) instead of the backoff, when it
                           has no usable ``Retry-After``. The window is capped by
-                          ``retry_after_max`` and the deadline, as ``Retry-After`` is.
+                          ``retry_after_max`` and the deadline, as ``Retry-After`` is. Off by
+                          default until 1.0, to keep the promise that a minor release changes
+                          no existing behaviour.
         throttle_backoff_base: Base wait for a throttled response (429, or a spent
                           ``RateLimit`` quota) that names no wait. ``None`` (default) uses
                           ``backoff_base``. A rate limit usually needs longer than a failure:
@@ -98,7 +100,7 @@ class RetryConfig:
     retry_after_max: float = 120.0
     deadline: float | None = None
     min_attempt_seconds: float = 0.05
-    respect_ratelimit: bool = True
+    respect_ratelimit: bool = False
     throttle_backoff_base: float | None = None
 
     def __post_init__(self) -> None:

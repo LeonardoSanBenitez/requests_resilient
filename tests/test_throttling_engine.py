@@ -14,6 +14,7 @@ def cfg(**kw: object) -> RetryConfig:
     kw.setdefault("jitter", False)
     kw.setdefault("backoff_base", 1.0)
     kw.setdefault("backoff_factor", 2.0)
+    kw.setdefault("respect_ratelimit", True)  # off by default until 1.0; these tests are about it
     return RetryConfig(**kw)  # type: ignore[arg-type]
 
 
@@ -108,5 +109,5 @@ class TestConfig:
 
     def test_defaults(self) -> None:
         c = RetryConfig()
-        assert c.respect_ratelimit is True
+        assert c.respect_ratelimit is False
         assert c.throttle_backoff_base is None
