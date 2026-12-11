@@ -21,6 +21,7 @@ The interface is provisional until 1.0.
 
 from __future__ import annotations
 
+import base64
 import enum
 import random
 import time
@@ -44,6 +45,9 @@ __all__ = [
     "backoff_delay",
     "parse_retry_after",
     "retry_delay",
+    "RateLimitHint",
+    "parse_structured_list",
+    "ratelimit_hint",
 ]
 
 #: HTTP methods that are safe to repeat without side effects.
@@ -227,6 +231,235 @@ def parse_retry_after(value: object, now: datetime | None = None) -> float | Non
     if reference.tzinfo is None:
         reference = reference.replace(tzinfo=timezone.utc)
     return max(0.0, (when - reference).total_seconds())
+
+
+#: A parsed structured-field value: what ``parse_structured_list`` puts in items and parameters.
+BareItem = int | float | str | bytes | bool
+
+_TOKEN_EXTRA = set("!#$%&'*+-.^_`|~:/")
+_KEY_FIRST = set("abcdefghijklmnopqrstuvwxyz*")
+_KEY_REST = _KEY_FIRST | set("0123456789_-.")
+
+
+class _Reader:
+    """A cursor over one structured-field value (RFC 9651, section 4.2)."""
+
+    def __init__(self, text: str) -> None:
+        if not text.isascii():
+            raise ValueError("structured fields are ASCII")
+        self.text = text
+        self.pos = 0
+
+    def peek(self) -> str:
+        return self.text[self.pos] if self.pos < len(self.text) else ""
+
+    def take(self) -> str:
+        ch = self.peek()
+        self.pos += 1
+        return ch
+
+    def skip(self, chars: str) -> None:
+        while self.peek() and self.peek() in chars:
+            self.pos += 1
+
+    def at_end(self) -> bool:
+        return self.pos >= len(self.text)
+
+    def bare_item(self) -> BareItem:
+        ch = self.peek()
+        if ch == "-" or ch.isdigit():
+            return self.number()
+        if ch == '"':
+            return self.string()
+        if ch == ":":
+            return self.byte_sequence()
+        if ch == "?":
+            self.take()
+            flag = self.take()
+            if flag not in ("0", "1"):
+                raise ValueError("a boolean is ?0 or ?1")
+            return flag == "1"
+        if ch == "@":
+            self.take()
+            date = self.number()
+            if not isinstance(date, int):
+                raise ValueError("a date is an integer")
+            return date
+        if ch == "*" or ch.isalpha():
+            return self.token()
+        raise ValueError(f"no bare item at {self.pos}")
+
+    def number(self) -> int | float:
+        start = self.pos
+        if self.peek() == "-":
+            self.take()
+        if not self.peek().isdigit():
+            raise ValueError("a number needs a digit")
+        digits = ""
+        decimal = False
+        while self.peek().isdigit() or (self.peek() == "." and not decimal):
+            ch = self.take()
+            if ch == ".":
+                if len(digits) > 12:
+                    raise ValueError("too many integer digits in a decimal")
+                decimal = True
+            digits += ch
+            if len(digits) > (16 if decimal else 15):
+                raise ValueError("number too long")
+        text = self.text[start : self.pos]
+        if decimal:
+            if digits.endswith(".") or len(digits.split(".")[1]) > 3:
+                raise ValueError("a decimal has one to three fractional digits")
+            return float(text)
+        return int(text)
+
+    def string(self) -> str:
+        self.take()  # the opening quote
+        out = []
+        while True:
+            ch = self.take()
+            if ch == "":
+                raise ValueError("unterminated string")
+            if ch == "\\":
+                escaped = self.take()
+                if escaped not in ('"', "\\"):
+                    raise ValueError('only \\" and \\\\ may be escaped')
+                out.append(escaped)
+            elif ch == '"':
+                return "".join(out)
+            elif not (" " <= ch <= "~"):
+                raise ValueError("strings hold printable ASCII only")
+            else:
+                out.append(ch)
+
+    def token(self) -> str:
+        start = self.pos
+        self.take()
+        while self.peek() and (self.peek().isalnum() or self.peek() in _TOKEN_EXTRA):
+            self.take()
+        return self.text[start : self.pos]
+
+    def byte_sequence(self) -> bytes:
+        self.take()
+        end = self.text.find(":", self.pos)
+        if end == -1:
+            raise ValueError("unterminated byte sequence")
+        encoded = self.text[self.pos : end]
+        self.pos = end + 1
+        return base64.b64decode(encoded, validate=True)  # binascii.Error is a ValueError
+
+    def key(self) -> str:
+        if self.peek() not in _KEY_FIRST or not self.peek():
+            raise ValueError(f"no key at {self.pos}")
+        start = self.pos
+        while self.peek() and self.peek() in _KEY_REST:
+            self.take()
+        return self.text[start : self.pos]
+
+    def parameters(self) -> dict[str, BareItem]:
+        params: dict[str, BareItem] = {}
+        while self.peek() == ";":
+            self.take()
+            self.skip(" ")
+            name = self.key()
+            value: BareItem = True
+            if self.peek() == "=":
+                self.take()
+                value = self.bare_item()
+            params[name] = value
+        return params
+
+    def member(self) -> tuple[BareItem | list[BareItem], dict[str, BareItem]]:
+        if self.peek() == "(":
+            self.take()
+            inner: list[BareItem] = []
+            while True:
+                self.skip(" ")
+                if self.peek() == ")":
+                    self.take()
+                    return inner, self.parameters()
+                if self.at_end():
+                    raise ValueError("unterminated inner list")
+                inner.append(self.bare_item())
+                self.parameters()  # an inner item's own parameters are not kept
+                if self.peek() not in (" ", ")"):
+                    raise ValueError("inner list items are separated by spaces")
+        return self.bare_item(), self.parameters()
+
+
+def parse_structured_list(text: str) -> list[tuple[BareItem | list[BareItem], dict[str, BareItem]]]:
+    """Parse a structured-field List (RFC 9651): ``[(item, parameters), ...]``.
+
+    An inner list is returned as a Python list of its items. Raises ``ValueError`` on anything
+    the grammar does not allow; an empty value is an empty list.
+    """
+    reader = _Reader(text)
+    reader.skip(" ")
+    members: list[tuple[BareItem | list[BareItem], dict[str, BareItem]]] = []
+    while not reader.at_end():
+        members.append(reader.member())
+        reader.skip(" \t")
+        if reader.at_end():
+            break
+        if reader.take() != ",":
+            raise ValueError(f"expected ',' at {reader.pos - 1}")
+        reader.skip(" \t")
+        if reader.at_end():
+            raise ValueError("trailing comma")
+    return members
+
+
+@dataclass(frozen=True)
+class RateLimitHint:
+    """What a ``RateLimit`` field says about retrying.
+
+    ``spent``: some quota policy has no quota left, so the response is throttling. ``wait``: the
+    longest effective window among the spent policies, in seconds, or ``None`` if none named one.
+    """
+
+    spent: bool = False
+    wait: float | None = None
+
+
+def _quota_number(params: dict[str, BareItem], *names: str) -> int | None:
+    """The first of ``names`` present in ``params``, as a non-negative integer, or ``None``.
+
+    Raises ``ValueError`` when present but not a non-negative integer: the field is malformed.
+    """
+    for name in names:
+        if name in params:
+            value = params[name]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+            return value
+    return None
+
+
+def ratelimit_hint(value: object) -> RateLimitHint:
+    """Read a ``RateLimit`` response field (draft-ietf-httpapi-ratelimit-headers).
+
+    Draft 12 names the available quota ``a`` and the effective window ``w``; drafts 08 to 11
+    named them ``r`` and ``t``. Both are read, the newer name first. A field that is absent or
+    malformed gives ``RateLimitHint()`` (no hint), as the draft requires; this never raises.
+    """
+    if not isinstance(value, str):
+        return RateLimitHint()
+    try:
+        members = parse_structured_list(value)
+        spent = False
+        windows: list[int] = []
+        for item, params in members:
+            if isinstance(item, list):
+                continue
+            quota = _quota_number(params, "a", "r")
+            window = _quota_number(params, "w", "t")
+            if quota == 0:
+                spent = True
+                if window is not None:
+                    windows.append(window)
+    except ValueError:
+        return RateLimitHint()
+    return RateLimitHint(spent=spent, wait=float(max(windows)) if windows else None)
 
 
 class RetryEngine:
