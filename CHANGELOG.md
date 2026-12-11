@@ -5,6 +5,15 @@ This project follows [Semantic Versioning](https://semver.org/): patch releases 
 minor releases add to the public API without changing what already exists, and major releases may
 change it with a documented migration.
 
+## Unreleased
+
+### Fixed
+- With `stream=True`, a response that was retried after kept its connection out of the pool
+  until garbage collection; with a blocking pool of one connection the retry then waited for
+  ever. Before retrying, the session now reads that response's body (normally a short error
+  page), which returns the connection to the pool and keeps the response whole in case it is
+  the one handed back.
+
 ## 0.5.0 - 2026-12-11
 
 ### Added

@@ -67,6 +67,21 @@ def _header(headers: object, name: str) -> object:
     return _Absent
 
 
+def _release(response: requests.Response) -> None:
+    """Give ``response``'s connection back to the pool before retrying, keeping it usable.
+
+    With ``stream=True`` a response holds its connection until its body is read or it is
+    closed; the retry would then need another connection (or wait for ever on a blocking
+    pool of one). Reading the body releases the connection and keeps the response whole, in
+    case it is the one handed back when every later attempt fails. The body of a retryable
+    response is normally a short error page. If reading fails, the response is closed.
+    """
+    try:
+        _ = response.content  # reading the body is what releases the connection
+    except Exception:
+        response.close()
+
+
 def _is_key(value: object) -> bool:
     return isinstance(value, (str, bytes)) and len(value.strip()) > 0
 
@@ -355,6 +370,8 @@ class ResilientSession(requests.Session):
             )
             if isinstance(decision, Stop) and decision.reason in (Reason.ACCEPTED, Reason.NON_IDEMPOTENT):
                 return response
+            if isinstance(decision, Sleep):
+                _release(response)
             logger.debug(
                 "Response %d is retryable (attempt %d/%d)",
                 response.status_code,
