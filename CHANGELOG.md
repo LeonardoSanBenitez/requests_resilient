@@ -5,7 +5,7 @@ This project follows [Semantic Versioning](https://semver.org/): patch releases 
 minor releases add to the public API without changing what already exists, and major releases may
 change it with a documented migration.
 
-## Unreleased
+## 0.5.1 - 2026-12-11
 
 ### Fixed
 - With `stream=True`, a response that was retried after kept its connection out of the pool
