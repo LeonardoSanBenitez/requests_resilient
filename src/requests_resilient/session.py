@@ -12,7 +12,7 @@ import requests
 
 from requests_resilient.core import IDEMPOTENT_METHODS, Decision, ErrorKind, Outcome, Reason, RetryEngine, Sleep, Stop
 from requests_resilient.errors import DeadlineExceededError, MaxRetriesExceededError
-from requests_resilient.retry import RetryConfig, retry_after_header
+from requests_resilient.retry import RetryConfig, ratelimit_header, retry_after_header
 
 logger = logging.getLogger(__name__)
 
@@ -213,6 +213,7 @@ class ResilientSession(requests.Session):
                     status=response.status_code,
                     retryable=cfg.is_retryable(response),
                     retry_after=retry_after_header(response),
+                    ratelimit=ratelimit_header(response),
                 )
             )
             if isinstance(decision, Stop) and decision.reason in (Reason.ACCEPTED, Reason.NON_IDEMPOTENT):

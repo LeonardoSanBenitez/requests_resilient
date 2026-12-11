@@ -21,6 +21,7 @@ The interface is provisional until 1.0.
 
 from __future__ import annotations
 
+import base64
 import enum
 import random
 import time
@@ -44,6 +45,9 @@ __all__ = [
     "backoff_delay",
     "parse_retry_after",
     "retry_delay",
+    "RateLimitHint",
+    "parse_structured_list",
+    "ratelimit_hint",
 ]
 
 #: HTTP methods that are safe to repeat without side effects.
@@ -63,8 +67,10 @@ class Reason(enum.Enum):
     """Why the engine asked for a wait, or why it stopped."""
 
     # Sleep reasons
-    BACKOFF = "backoff"
+    BACKOFF = "backoff"  # a failure: the configured backoff
+    THROTTLED = "throttled"  # throttling (429, or a spent RateLimit quota): the backoff
     RETRY_AFTER = "retry_after"
+    RATELIMIT = "ratelimit"  # the window of a spent RateLimit quota
     # Stop reasons
     ACCEPTED = "accepted"  # the response is not retryable: hand it back
     NON_IDEMPOTENT = "non_idempotent"  # retryable response, but the method may not be repeated
@@ -80,13 +86,15 @@ class Outcome:
 
     Exactly one of ``status`` and ``error`` is set. ``retryable`` is the caller's
     classification of a response (``RetryConfig.is_retryable``) and is ignored for errors.
-    ``retry_after`` is the raw ``Retry-After`` header value, if the response had one.
+    ``retry_after`` and ``ratelimit`` are the raw ``Retry-After`` and ``RateLimit`` header
+    values, if the response had them.
     """
 
     status: int | None = None
     error: ErrorKind | None = None
     retryable: bool = False
     retry_after: str | None = None
+    ratelimit: str | None = None
 
     def __post_init__(self) -> None:
         if (self.status is None) == (self.error is None):
@@ -135,20 +143,27 @@ class RetrySettings(Protocol):
     retry_after_max: float
     deadline: float | None
     min_attempt_seconds: float
+    respect_ratelimit: bool
+    throttle_backoff_base: float | None
 
 
-def backoff_delay(settings: RetrySettings, attempt: int) -> float:
+def backoff_delay(settings: RetrySettings, attempt: int, throttled: bool = False) -> float:
     """Seconds to wait before retry number ``attempt`` (1-indexed); 0.0 for ``attempt <= 0``.
 
     ``min(base * factor ** (attempt - 1), max)``, then, with jitter, scaled by a uniform
     factor in [0.5, 1.0). A growth too large for a float is the cap, never an error.
+    ``base`` is ``throttle_backoff_base`` for a ``throttled`` response when that is set, else
+    ``backoff_base``.
     """
     if attempt <= 0:
         return 0.0
-    if settings.backoff_base == 0:
+    base = settings.backoff_base
+    if throttled and settings.throttle_backoff_base is not None:
+        base = settings.throttle_backoff_base
+    if base == 0:
         return 0.0
     try:
-        raw = min(settings.backoff_base * float(settings.backoff_factor ** (attempt - 1)), settings.backoff_max)
+        raw = min(base * float(settings.backoff_factor ** (attempt - 1)), settings.backoff_max)
     except OverflowError:
         raw = settings.backoff_max
     if settings.jitter:
@@ -229,6 +244,235 @@ def parse_retry_after(value: object, now: datetime | None = None) -> float | Non
     return max(0.0, (when - reference).total_seconds())
 
 
+#: A parsed structured-field value: what ``parse_structured_list`` puts in items and parameters.
+BareItem = int | float | str | bytes | bool
+
+_TOKEN_EXTRA = set("!#$%&'*+-.^_`|~:/")
+_KEY_FIRST = set("abcdefghijklmnopqrstuvwxyz*")
+_KEY_REST = _KEY_FIRST | set("0123456789_-.")
+
+
+class _Reader:
+    """A cursor over one structured-field value (RFC 9651, section 4.2)."""
+
+    def __init__(self, text: str) -> None:
+        if not text.isascii():
+            raise ValueError("structured fields are ASCII")
+        self.text = text
+        self.pos = 0
+
+    def peek(self) -> str:
+        return self.text[self.pos] if self.pos < len(self.text) else ""
+
+    def take(self) -> str:
+        ch = self.peek()
+        self.pos += 1
+        return ch
+
+    def skip(self, chars: str) -> None:
+        while self.peek() and self.peek() in chars:
+            self.pos += 1
+
+    def at_end(self) -> bool:
+        return self.pos >= len(self.text)
+
+    def bare_item(self) -> BareItem:
+        ch = self.peek()
+        if ch == "-" or ch.isdigit():
+            return self.number()
+        if ch == '"':
+            return self.string()
+        if ch == ":":
+            return self.byte_sequence()
+        if ch == "?":
+            self.take()
+            flag = self.take()
+            if flag not in ("0", "1"):
+                raise ValueError("a boolean is ?0 or ?1")
+            return flag == "1"
+        if ch == "@":
+            self.take()
+            date = self.number()
+            if not isinstance(date, int):
+                raise ValueError("a date is an integer")
+            return date
+        if ch == "*" or ch.isalpha():
+            return self.token()
+        raise ValueError(f"no bare item at {self.pos}")
+
+    def number(self) -> int | float:
+        start = self.pos
+        if self.peek() == "-":
+            self.take()
+        if not self.peek().isdigit():
+            raise ValueError("a number needs a digit")
+        digits = ""
+        decimal = False
+        while self.peek().isdigit() or (self.peek() == "." and not decimal):
+            ch = self.take()
+            if ch == ".":
+                if len(digits) > 12:
+                    raise ValueError("too many integer digits in a decimal")
+                decimal = True
+            digits += ch
+            if len(digits) > (16 if decimal else 15):
+                raise ValueError("number too long")
+        text = self.text[start : self.pos]
+        if decimal:
+            if digits.endswith(".") or len(digits.split(".")[1]) > 3:
+                raise ValueError("a decimal has one to three fractional digits")
+            return float(text)
+        return int(text)
+
+    def string(self) -> str:
+        self.take()  # the opening quote
+        out = []
+        while True:
+            ch = self.take()
+            if ch == "":
+                raise ValueError("unterminated string")
+            if ch == "\\":
+                escaped = self.take()
+                if escaped not in ('"', "\\"):
+                    raise ValueError('only \\" and \\\\ may be escaped')
+                out.append(escaped)
+            elif ch == '"':
+                return "".join(out)
+            elif not (" " <= ch <= "~"):
+                raise ValueError("strings hold printable ASCII only")
+            else:
+                out.append(ch)
+
+    def token(self) -> str:
+        start = self.pos
+        self.take()
+        while self.peek() and (self.peek().isalnum() or self.peek() in _TOKEN_EXTRA):
+            self.take()
+        return self.text[start : self.pos]
+
+    def byte_sequence(self) -> bytes:
+        self.take()
+        end = self.text.find(":", self.pos)
+        if end == -1:
+            raise ValueError("unterminated byte sequence")
+        encoded = self.text[self.pos : end]
+        self.pos = end + 1
+        return base64.b64decode(encoded, validate=True)  # binascii.Error is a ValueError
+
+    def key(self) -> str:
+        if self.peek() not in _KEY_FIRST or not self.peek():
+            raise ValueError(f"no key at {self.pos}")
+        start = self.pos
+        while self.peek() and self.peek() in _KEY_REST:
+            self.take()
+        return self.text[start : self.pos]
+
+    def parameters(self) -> dict[str, BareItem]:
+        params: dict[str, BareItem] = {}
+        while self.peek() == ";":
+            self.take()
+            self.skip(" ")
+            name = self.key()
+            value: BareItem = True
+            if self.peek() == "=":
+                self.take()
+                value = self.bare_item()
+            params[name] = value
+        return params
+
+    def member(self) -> tuple[BareItem | list[BareItem], dict[str, BareItem]]:
+        if self.peek() == "(":
+            self.take()
+            inner: list[BareItem] = []
+            while True:
+                self.skip(" ")
+                if self.peek() == ")":
+                    self.take()
+                    return inner, self.parameters()
+                if self.at_end():
+                    raise ValueError("unterminated inner list")
+                inner.append(self.bare_item())
+                self.parameters()  # an inner item's own parameters are not kept
+                if self.peek() not in (" ", ")"):
+                    raise ValueError("inner list items are separated by spaces")
+        return self.bare_item(), self.parameters()
+
+
+def parse_structured_list(text: str) -> list[tuple[BareItem | list[BareItem], dict[str, BareItem]]]:
+    """Parse a structured-field List (RFC 9651): ``[(item, parameters), ...]``.
+
+    An inner list is returned as a Python list of its items. Raises ``ValueError`` on anything
+    the grammar does not allow; an empty value is an empty list.
+    """
+    reader = _Reader(text)
+    reader.skip(" ")
+    members: list[tuple[BareItem | list[BareItem], dict[str, BareItem]]] = []
+    while not reader.at_end():
+        members.append(reader.member())
+        reader.skip(" \t")
+        if reader.at_end():
+            break
+        if reader.take() != ",":
+            raise ValueError(f"expected ',' at {reader.pos - 1}")
+        reader.skip(" \t")
+        if reader.at_end():
+            raise ValueError("trailing comma")
+    return members
+
+
+@dataclass(frozen=True)
+class RateLimitHint:
+    """What a ``RateLimit`` field says about retrying.
+
+    ``spent``: some quota policy has no quota left, so the response is throttling. ``wait``: the
+    longest effective window among the spent policies, in seconds, or ``None`` if none named one.
+    """
+
+    spent: bool = False
+    wait: float | None = None
+
+
+def _quota_number(params: dict[str, BareItem], *names: str) -> int | None:
+    """The first of ``names`` present in ``params``, as a non-negative integer, or ``None``.
+
+    Raises ``ValueError`` when present but not a non-negative integer: the field is malformed.
+    """
+    for name in names:
+        if name in params:
+            value = params[name]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+            return value
+    return None
+
+
+def ratelimit_hint(value: object) -> RateLimitHint:
+    """Read a ``RateLimit`` response field (draft-ietf-httpapi-ratelimit-headers).
+
+    Draft 12 names the available quota ``a`` and the effective window ``w``; drafts 08 to 11
+    named them ``r`` and ``t``. Both are read, the newer name first. A field that is absent or
+    malformed gives ``RateLimitHint()`` (no hint), as the draft requires; this never raises.
+    """
+    if not isinstance(value, str):
+        return RateLimitHint()
+    try:
+        members = parse_structured_list(value)
+        spent = False
+        windows: list[int] = []
+        for item, params in members:
+            if isinstance(item, list):
+                continue
+            quota = _quota_number(params, "a", "r")
+            window = _quota_number(params, "w", "t")
+            if quota == 0:
+                spent = True
+                if window is not None:
+                    windows.append(window)
+    except ValueError:
+        return RateLimitHint()
+    return RateLimitHint(spent=spent, wait=float(max(windows)) if windows else None)
+
+
 class RetryEngine:
     """Decides, attempt by attempt, whether one request is retried and after how long.
 
@@ -271,6 +515,9 @@ class RetryEngine:
         # The Retry-After of the most recent attempt. Cleared by a connection error: a stale
         # header from an earlier response must not steer the wait after a failure.
         self._hint: str | None = None
+        # What the most recent response's RateLimit field said; cleared like the hint.
+        self._ratelimit = RateLimitHint()
+        self._throttled = False
 
     def remaining(self) -> float | None:
         """Seconds left before the deadline (negative once past it), or ``None`` without one."""
@@ -307,21 +554,39 @@ class RetryEngine:
         self.attempts += 1
         if outcome.error is not None:
             self._hint = None
+            self._ratelimit = RateLimitHint()
+            self._throttled = False
             if not (self.repeatable and self.settings.retry_on_exception):
                 return Stop(Reason.ERROR_NOT_RETRYABLE)
         else:
             self._hint = outcome.retry_after
+            self._ratelimit = ratelimit_hint(outcome.ratelimit)
+            self._throttled = outcome.status == 429 or self._ratelimit.spent
             if not outcome.retryable:
                 return Stop(Reason.ACCEPTED)
             if not self.repeatable:
                 return Stop(Reason.NON_IDEMPOTENT)
         if self.attempts >= self.settings.max_retries:
             return Stop(Reason.ATTEMPTS)
-        hinted = self.settings.respect_retry_after and parse_retry_after(self._hint) is not None
-        wait = retry_delay(self.settings, self.attempts, self._hint)
+        wait, reason = self._server_wait()
         if wait is None:
+            wait = backoff_delay(self.settings, self.attempts, throttled=self._throttled)
+            reason = Reason.THROTTLED if self._throttled else Reason.BACKOFF
+        elif wait > self.settings.retry_after_max:
             return Stop(Reason.RETRY_AFTER_TOO_LONG)
         left = self.remaining()
         if left is not None and not self._fits(left - wait):
             return Stop(Reason.DEADLINE)
-        return Sleep(wait, Reason.RETRY_AFTER if hinted else Reason.BACKOFF)
+        return Sleep(wait, reason)
+
+    def _server_wait(self) -> tuple[float | None, Reason]:
+        """The wait the server named, and how: ``Retry-After`` first, then a spent
+        ``RateLimit`` window (the draft gives ``Retry-After`` precedence); ``None`` if neither.
+        """
+        if self.settings.respect_retry_after:
+            hinted = parse_retry_after(self._hint)
+            if hinted is not None:
+                return hinted, Reason.RETRY_AFTER
+        if self.settings.respect_ratelimit and self._ratelimit.wait is not None:
+            return self._ratelimit.wait, Reason.RATELIMIT
+        return None, Reason.BACKOFF

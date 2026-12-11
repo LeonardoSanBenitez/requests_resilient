@@ -111,6 +111,29 @@ parse_retry_after('Wed, 21 Oct 2026 07:28:00 GMT')    # seconds from now, never 
 parse_retry_after('soon')                             # None -> no usable hint
 ```
 
+## Rate limits: the `RateLimit` field, and throttling apart from failure
+
+Some servers describe their quota with the IETF `RateLimit` field (an Internet-Draft, not yet
+an RFC). With `RetryConfig(respect_ratelimit=True)` (off by default until 1.0, so that
+upgrading changes no waits), when a retryable response has no usable `Retry-After` but says a
+quota is spent,
+`RateLimit: "default";a=0;w=30`, the next attempt waits that window, 30 seconds, under the same
+rules as `Retry-After`: no jitter, and above `retry_after_max` the response is returned to you.
+`Retry-After` wins when both are present. The older drafts' `r` and `t` parameters are read too,
+and a malformed field is ignored.
+
+A throttled response (429, or a spent quota) and a failed one (5xx, a broken connection) are
+told apart. A rate limit usually needs a longer wait than a failure, so throttling can have its
+own base:
+
+```python
+# Failures retry fast; rate limits start at one second.
+RetryConfig(backoff_base=0.05, throttle_backoff_base=1.0)
+```
+
+Vendor fields such as `X-RateLimit-Reset` are not read: their meanings differ by vendor (an
+epoch time at one, a duration at another), and a wrong guess is a very long wait or none.
+
 ## Asynchronous requests
 
 **Removed in v0.3.0.** There is no `async_get`. For async HTTP with retry, use `httpx` with
