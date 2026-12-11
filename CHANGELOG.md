@@ -45,6 +45,8 @@ change it with a documented migration.
   `requests_resilient.core` is provisional and may change before 1.0.
 
 ### Notes
+- `docs/decision-table.md`: what happens for each kind of response, generated from the code
+  by `scripts/decision_table.py` and checked by a test.
 - Code that changes nothing behaves as in 0.3.2, and the existing public API is unchanged. A characterization suite
   (`tests/test_session_behaviour.py`) pins down the retry behaviour of 0.3.2 and passes unchanged.
 

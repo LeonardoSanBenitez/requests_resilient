@@ -34,6 +34,10 @@ idempotent methods (GET, HEAD, OPTIONS, PUT, DELETE). POST and PATCH are left al
 request carries an idempotency key (below), because retrying a request the server already ran
 can duplicate a side effect: a second charge, a second order.
 
+[`docs/decision-table.md`](docs/decision-table.md) lists, case by case, what the server sends,
+how long the client waits, and what your code gets back. It is generated from the library
+itself, and a test fails if it falls out of date.
+
 ## Retrying POST safely: idempotency keys
 
 A server that supports idempotency keys (Stripe does; the `Idempotency-Key` header is an IETF
