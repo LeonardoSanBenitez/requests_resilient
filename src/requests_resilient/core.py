@@ -50,6 +50,10 @@ __all__ = [
     "BudgetState",
     "RetryBudget",
     "SlidingWindow",
+    "BreakerState",
+    "CallResult",
+    "CircuitBreaker",
+    "Permit",
     "RateLimitHint",
     "parse_structured_list",
     "ratelimit_hint",
@@ -82,6 +86,7 @@ class Reason(enum.Enum):
     ERROR_NOT_RETRYABLE = "error_not_retryable"  # connection error that may not be retried
     ATTEMPTS = "attempts"  # every allowed attempt has been made
     RETRY_AFTER_TOO_LONG = "retry_after_too_long"  # the server asked for more than retry_after_max
+    CIRCUIT_OPEN = "circuit_open"  # the destination's circuit breaker refused the attempt (design 0005)
     BUDGET = "budget"  # the retry budget for this destination is spent (design 0004)
     DEADLINE = "deadline"  # another attempt would not fit in what is left of the deadline
 
@@ -594,6 +599,203 @@ class BudgetState:
             return self._clock() - self._last_activity >= self.policy.window
 
 
+class CallResult(enum.Enum):
+    """What one attempt says about its destination's health (design 0005)."""
+
+    SUCCESS = "success"  # any response that is not a failure or throttling, 4xx included
+    FAILURE = "failure"  # a connection error, a timeout, or a 5xx that is not throttling
+    IGNORED = "ignored"  # throttling: the host is answering, and asking this client to slow down
+
+
+@dataclass(frozen=True)
+class CircuitBreaker:
+    """When to stop sending to a destination that keeps failing, and how to try it again.
+
+    Closed: calls flow; once the last ``window`` seconds hold at least ``minimum_calls`` calls
+    and ``failure_rate`` of them failed (or, with ``slow_call_after`` set, ``slow_call_rate`` of
+    them took that long), the breaker opens. Open: calls are refused for ``open_for`` seconds.
+    Half-open: up to ``half_open_probes`` calls at once; any failed probe reopens it, and that
+    many successes close it. ``mode="shadow"`` runs the machine and refuses nothing.
+    """
+
+    window: int = 60
+    minimum_calls: int = 20
+    failure_rate: float = 0.5
+    slow_call_after: float | None = None
+    slow_call_rate: float = 1.0
+    open_for: float = 30.0
+    half_open_probes: int = 3
+    mode: str = "enforce"
+
+    def __post_init__(self) -> None:
+        if not (isinstance(self.window, int) and self.window >= 1):
+            raise ValueError(f"window must be a whole number of seconds, at least 1, got {self.window!r}")
+        if not (isinstance(self.minimum_calls, int) and self.minimum_calls >= 1):
+            raise ValueError(f"minimum_calls must be at least 1, got {self.minimum_calls!r}")
+        if not 0 < self.failure_rate <= 1:
+            raise ValueError(f"failure_rate must be in (0, 1], got {self.failure_rate!r}")
+        if self.slow_call_after is not None and not self.slow_call_after >= 0:
+            raise ValueError(f"slow_call_after must be None or zero or more, got {self.slow_call_after!r}")
+        if not 0 < self.slow_call_rate <= 1:
+            raise ValueError(f"slow_call_rate must be in (0, 1], got {self.slow_call_rate!r}")
+        if not self.open_for >= 0:
+            raise ValueError(f"open_for must be zero or more, got {self.open_for!r}")
+        if not (isinstance(self.half_open_probes, int) and self.half_open_probes >= 1):
+            raise ValueError(f"half_open_probes must be at least 1, got {self.half_open_probes!r}")
+        if self.mode not in ("enforce", "shadow"):
+            raise ValueError(f"mode must be 'enforce' or 'shadow', got {self.mode!r}")
+
+
+@dataclass(frozen=True)
+class Permit:
+    """Leave to make one call, to be handed back to ``BreakerState.record``.
+
+    ``generation`` ties it to the state it was granted in, so a call started before a transition
+    and reported after it counts for nothing. ``probe`` identifies a half-open probe's lease.
+    A call shadow mode lets through where it would have refused gets neither a probe nor a
+    closed state to count in, so ``record`` ignores it in every state.
+    """
+
+    generation: int
+    probe: int | None = None
+
+
+class BreakerState:
+    """The state of one ``CircuitBreaker`` for one destination. Thread-safe."""
+
+    def __init__(self, policy: CircuitBreaker, clock: Callable[[], float] | None = None) -> None:
+        self.policy = policy
+        self._clock = clock if clock is not None else time.monotonic
+        self._lock = threading.Lock()
+        self._state = "closed"
+        self._generation = 0
+        self._window = self._new_window()
+        self._opened_at = 0.0
+        self._probes: dict[int, float] = {}  # lease id -> when granted
+        self._next_probe = 0
+        self._successes = 0
+        self._transitions: list[str] = []
+        self._shadow_refusals = 0
+        self._last_activity = self._clock()
+
+    def _new_window(self) -> SlidingWindow:
+        return SlidingWindow(self.policy.window, ("calls", "failures", "slow"), self._clock)
+
+    def _move(self, state: str, now: float) -> None:
+        self._state = state
+        self._generation += 1
+        self._transitions.append(state)
+        self._probes.clear()
+        self._successes = 0
+        if state == "open":
+            self._opened_at = now
+        elif state == "closed":
+            self._window = self._new_window()
+
+    def _refresh(self, now: float) -> None:
+        if self._state == "open" and now >= self._opened_at + self.policy.open_for:
+            self._move("half_open", now)
+        if self._state == "half_open":
+            for lease, granted in list(self._probes.items()):
+                if now >= granted + self.policy.open_for:
+                    del self._probes[lease]
+
+    @property
+    def state(self) -> str:
+        """``"closed"``, ``"open"`` or ``"half_open"``, as of now."""
+        with self._lock:
+            self._refresh(self._clock())
+            return self._state
+
+    def acquire(self) -> Permit | None:
+        """Leave for one call, or ``None`` when the breaker refuses it."""
+        with self._lock:
+            now = self._clock()
+            self._last_activity = now
+            self._refresh(now)
+            if self._state == "closed":
+                return Permit(self._generation)
+            if self._state == "half_open" and len(self._probes) < self.policy.half_open_probes:
+                lease = self._next_probe
+                self._next_probe += 1
+                self._probes[lease] = now
+                return Permit(self._generation, probe=lease)
+            if self.policy.mode == "shadow":
+                self._shadow_refusals += 1
+                return Permit(self._generation)
+            return None
+
+    def record(self, permit: Permit, result: CallResult, duration: float) -> None:
+        """Report how a permitted call went; ``duration`` in seconds, for slow calls."""
+        with self._lock:
+            now = self._clock()
+            self._refresh(now)
+            if permit.generation != self._generation:
+                return
+            p = self.policy
+            slow = p.slow_call_after is not None and duration >= p.slow_call_after
+            if self._state == "closed":
+                if result is CallResult.IGNORED:
+                    return
+                self._window.add("calls")
+                if result is CallResult.FAILURE:
+                    self._window.add("failures")
+                if slow:
+                    self._window.add("slow")
+                calls = self._window.total("calls")
+                if calls >= p.minimum_calls and (
+                    self._window.total("failures") >= p.failure_rate * calls or (p.slow_call_after is not None and self._window.total("slow") >= p.slow_call_rate * calls)
+                ):
+                    self._move("open", now)
+            elif self._state == "half_open":
+                if permit.probe is None or permit.probe not in self._probes:
+                    return  # an expired lease: counts for nothing
+                del self._probes[permit.probe]
+                if result is CallResult.IGNORED:
+                    return
+                if result is CallResult.FAILURE or slow:
+                    self._move("open", now)
+                    return
+                self._successes += 1
+                if self._successes >= p.half_open_probes:
+                    self._move("closed", now)
+
+    def reopens_in(self) -> float:
+        """Seconds until an open breaker lets a probe through; 0.0 when it is not open."""
+        with self._lock:
+            now = self._clock()
+            self._refresh(now)
+            return max(0.0, self._opened_at + self.policy.open_for - now) if self._state == "open" else 0.0
+
+    def probes_in_flight(self) -> int:
+        with self._lock:
+            self._refresh(self._clock())
+            return len(self._probes)
+
+    def calls_in_window(self) -> int:
+        with self._lock:
+            return self._window.total("calls")
+
+    def take_transitions(self) -> list[str]:
+        """States entered since the last call, oldest first (for the session's log)."""
+        with self._lock:
+            self._refresh(self._clock())
+            moved, self._transitions = self._transitions, []
+            return moved
+
+    def take_shadow_refusals(self) -> int:
+        with self._lock:
+            n, self._shadow_refusals = self._shadow_refusals, 0
+            return n
+
+    def idle(self) -> bool:
+        """Closed and untouched for a whole window: nothing worth keeping."""
+        with self._lock:
+            now = self._clock()
+            self._refresh(now)
+            return self._state == "closed" and now - self._last_activity >= self.policy.window
+
+
 class RetryEngine:
     """Decides, attempt by attempt, whether one request is retried and after how long.
 
@@ -613,6 +815,7 @@ class RetryEngine:
         has_idempotency_key: the request carries an idempotency key, so the server can recognise
             a repeat and the request may be retried whatever its method.
         budget: the retry budget of this request's destination; asked last, before a wait.
+        breaker: the circuit breaker of this request's destination; asked before every attempt.
         clock: seconds from any fixed point, never going backwards; ``time.monotonic`` (looked up
             when the engine is made) by default. Injectable for tests.
     """
@@ -626,6 +829,7 @@ class RetryEngine:
         has_idempotency_key: bool = False,
         clock: Callable[[], float] | None = None,
         budget: BudgetState | None = None,
+        breaker: BreakerState | None = None,
     ) -> None:
         self.settings = settings
         self.method = method.upper()
@@ -633,6 +837,9 @@ class RetryEngine:
         self.attempts = 0
         self._clock = clock if clock is not None else time.monotonic
         self._budget = budget
+        self._breaker = breaker
+        self._permit: Permit | None = None  # the breaker's leave for the attempt in flight
+        self._attempt_started = 0.0
         self._deadline_at: float | None = None
         if settings.deadline is not None:
             self._deadline_at = self._clock() + settings.deadline
@@ -657,6 +864,8 @@ class RetryEngine:
         """
         if self.settings.max_retries <= 0:
             return Stop(Reason.ATTEMPTS)
+        if not self._permit_attempt():
+            return Stop(Reason.CIRCUIT_OPEN)
         if self._budget is not None:
             self._budget.record_request()
         return Proceed(timeout=self.remaining())
@@ -669,7 +878,32 @@ class RetryEngine:
         left = self.remaining()
         if left is not None and not self._fits(left):
             return Stop(Reason.DEADLINE)
-        return Proceed(timeout=left)
+        if not self._permit_attempt():
+            return Stop(Reason.CIRCUIT_OPEN)
+        return Proceed(timeout=self.remaining())
+
+    def _permit_attempt(self) -> bool:
+        """Ask the breaker for leave to make an attempt now; start timing it."""
+        self._attempt_started = self._clock()
+        if self._breaker is None:
+            return True
+        self._permit = self._breaker.acquire()
+        return self._permit is not None
+
+    def _report(self, outcome: Outcome) -> None:
+        """Tell the breaker how the attempt went (design 0005: throttling counts neither way)."""
+        if self._breaker is None or self._permit is None:
+            return
+        if outcome.error is not None:
+            result = CallResult.FAILURE
+        elif outcome.status == 429 or ratelimit_hint(outcome.ratelimit).spent:
+            result = CallResult.IGNORED
+        elif outcome.status is not None and outcome.status >= 500:
+            result = CallResult.FAILURE
+        else:
+            result = CallResult.SUCCESS
+        self._breaker.record(self._permit, result, self._clock() - self._attempt_started)
+        self._permit = None
 
     def _fits(self, left: float) -> bool:
         """Whether an attempt that starts with ``left`` seconds remaining is worth making."""
@@ -678,6 +912,7 @@ class RetryEngine:
     def observe(self, outcome: Outcome) -> Sleep | Stop:
         """Record one attempt's outcome and decide what happens next."""
         self.attempts += 1
+        self._report(outcome)
         if outcome.error is not None:
             self._hint = None
             self._ratelimit = RateLimitHint()

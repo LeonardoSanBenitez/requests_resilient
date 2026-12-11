@@ -18,6 +18,15 @@ change it with a documented migration.
   `RetryBudget(mode="shadow")` refuses nothing and logs, at most once per window and
   destination, what it would have refused. Off by default until 1.0.
   See `docs/design/0004-retry-budget.md`.
+- `RetryConfig(circuit_breaker=CircuitBreaker())`: a circuit breaker per destination. When at
+  least `minimum_calls` (20) attempts in the last `window` (60 s) were made and `failure_rate`
+  (half) of them failed (connection errors, timeouts, 5xx; throttling counts neither way, 4xx
+  is a success), it refuses requests for `open_for` (30 s), then lets `half_open_probes` (3)
+  through: any failed probe reopens it, that many successes close it. Slow calls can count as
+  failures (`slow_call_after`, off by default). A refused request raises `CircuitOpenError` (a
+  `MaxRetriesExceededError`) without being sent, or returns the last response if a retry was
+  refused. Transitions are logged at WARNING; `mode="shadow"` refuses nothing. Off by default
+  until 1.0. See `docs/design/0005-circuit-breaker.md`.
 
 ## 0.4.0 - 2026-12-11
 
