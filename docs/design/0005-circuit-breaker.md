@@ -1,6 +1,6 @@
 # 0005: A circuit breaker per destination
 
-Status: proposed, 2026-12-11. Targets M3 (0.5.0), with the retry budget of 0004, whose
+Status: accepted, 2026-12-11 (after a second reading: probe slots became leases). Targets M3 (0.5.0), with the retry budget of 0004, whose
 `SlidingWindow` it reuses. Builds on 0003 for what counts as a failure.
 
 ## The problem
@@ -48,6 +48,11 @@ calling a server at high volume.
   failed a probe has not recovered, and one rule is easier to reason about than a rate over
   three calls. An ignored probe (throttled) frees its slot and counts neither way. Closing
   starts a fresh window, so old failures cannot trip it again at once.
+- **Probe slots are leases.** A probe whose outcome never comes back (the attempt raised an
+  exception the session does not catch, such as an invalid URL, or its thread died) would hold
+  its slot for ever, and a breaker whose slots are all held refuses everything for ever. So a
+  slot expires `open_for` seconds after it was granted, and an expired probe counts as neither
+  success nor failure.
 - Counting uses the `SlidingWindow` of 0004 with fields `calls`, `failures`, `slow`.
 - One lock per destination guards state and counters; no I/O under it.
 
@@ -90,7 +95,8 @@ WARNING. The default becomes an enforced breaker in 1.0.
 - `minimum_calls`: never opens below it, whatever the failures.
 - Classification: 429 and a spent quota are ignored, 404 is a success, 5xx and connection errors
   fail, slow calls count only when enabled.
-- Half-open: at most `half_open_probes` concurrent probes (a threaded test), close on success,
+- Half-open: at most `half_open_probes` concurrent probes (a threaded test), a lease that
+  expires frees its slot, close on success,
   reopen on failure.
 - Session: a refused first attempt raises `CircuitOpenError` without touching the network; one
   destination's open breaker does not affect another; shadow mode logs transitions and refuses
