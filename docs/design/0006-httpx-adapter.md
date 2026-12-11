@@ -1,6 +1,7 @@
 # 0006: httpx, sync and async, through a transport
 
-Status: proposed, 2026-12-11. Targets M4. Builds on 0001 (the engine does no I/O), which was
+Status: accepted, 2026-12-11 (after a second reading: how `is_retryable` is typed and called, and
+where `auto` puts the key). Targets M4. Builds on 0001 (the engine does no I/O), which was
 written so that this adapter would need no new decisions, only new I/O.
 
 ## The problem
@@ -45,6 +46,13 @@ each of those.
   `RateLimit`, `retry_config.is_retryable`, which receives the `httpx.Response`).
   `httpx.TimeoutException` is `ErrorKind.TIMEOUT`; `httpx.NetworkError` and
   `httpx.RemoteProtocolError` are `ErrorKind.CONNECTION`. Anything else propagates.
+- **`is_retryable` receives the client's own response.** Its annotation stays
+  `Callable[[requests.Response], bool]`: widening it to a protocol would make every user's
+  callback typed `(r: requests.Response) -> bool` fail type checking (parameters are
+  contravariant). The httpx adapter calls it through a cast, and the documentation says the
+  callback gets an `httpx.Response` there; the default reads only `status_code`, which both have.
+- **`idempotency_key="auto"`** sets the key on the request's headers before the first attempt,
+  so `response.request` shows the key that was sent.
 - **Per-attempt timeout**: each attempt gets a copy of the request's extensions whose four
   timeouts are each `min(value, remaining)` (`None` becomes `remaining`), as 0002 decided for
   `requests`.
