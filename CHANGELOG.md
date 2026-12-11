@@ -7,6 +7,20 @@ change it with a documented migration.
 
 ## Unreleased
 
+### Added
+- `RetryConfig(deadline=...)`: the most time, in seconds, one request may take, attempts and
+  waits together. Each attempt's timeout is what is left (or the `timeout` you pass, if smaller),
+  no wait starts that would end past the deadline, and no retry starts with less than
+  `RetryConfig.min_attempt_seconds` (default 0.05) left. When the deadline stops a request you
+  get the last response, or `DeadlineExceededError` (a subclass of `MaxRetriesExceededError`) if
+  no attempt produced one. The default, `None`, changes nothing.
+- Idempotency keys: a request carrying an `Idempotency-Key` header (on the request or the
+  session, any letter case) is retried whatever its method, with the same key on every attempt.
+  `ResilientSession(idempotency_header=...)` changes the header name, and
+  `ResilientSession(idempotency_key="auto")` gives POST, PATCH and other non-idempotent requests
+  a UUID4 key when they have none. Both options are also arguments of `configure()`.
+  See `docs/design/0002-deadline-and-idempotency.md`.
+
 ### Fixed
 - A very large retry attempt number (for example `RetryConfig.wait_for_attempt(1100)` with the
   default factor of 2) raised `OverflowError` instead of waiting `backoff_max`. The backoff now

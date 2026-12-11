@@ -4,15 +4,60 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+import uuid
+from collections.abc import Mapping
+from typing import Any, Literal
 
 import requests
 
-from requests_resilient.core import Decision, ErrorKind, Outcome, Reason, RetryEngine, Sleep, Stop
-from requests_resilient.errors import MaxRetriesExceededError
+from requests_resilient.core import IDEMPOTENT_METHODS, Decision, ErrorKind, Outcome, Reason, RetryEngine, Sleep, Stop
+from requests_resilient.errors import DeadlineExceededError, MaxRetriesExceededError
 from requests_resilient.retry import RetryConfig, retry_after_header
 
 logger = logging.getLogger(__name__)
+
+#: The header the IETF draft and Stripe use for idempotency keys.
+DEFAULT_IDEMPOTENCY_HEADER = "Idempotency-Key"
+
+_Absent = object()
+
+
+def _header(headers: object, name: str) -> object:
+    """The value of header ``name`` in ``headers``, compared without case, or ``_Absent``."""
+    if not isinstance(headers, Mapping):
+        return _Absent
+    wanted = name.lower()
+    for key, value in headers.items():
+        if isinstance(key, str) and key.lower() == wanted:
+            return value
+    return _Absent
+
+
+def _is_key(value: object) -> bool:
+    return isinstance(value, (str, bytes)) and len(value.strip()) > 0
+
+
+def _cap_timeout(timeout: Any, left: float | None) -> Any:
+    """The ``timeout`` to pass to ``requests`` for an attempt with ``left`` seconds remaining.
+
+    Without a deadline (``left`` is ``None``) the caller's value is returned unchanged. With one,
+    each part of a number or a ``(connect, read)`` pair becomes ``min(part, left)``, and a part
+    that is ``None`` (no limit) becomes ``left``. Anything else (a ``urllib3`` ``Timeout`` object)
+    is passed through unchanged: the deadline still stops retries, but cannot shorten it.
+    """
+    if left is None:
+        return timeout
+    if timeout is None:
+        return left
+    if isinstance(timeout, tuple) and len(timeout) == 2:
+        connect, read = timeout
+        return (
+            left if connect is None else min(connect, left),
+            left if read is None else min(read, left),
+        )
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
+        return min(timeout, left)
+    return timeout
 
 
 def redact_url(url: str) -> str:
@@ -44,9 +89,19 @@ class ResilientSession(requests.Session):
     accepted by ``requests.Session.request`` are forwarded unchanged.
 
     Parameters:
-        retry_config:   Controls retry count, backoff and retry conditions.
-        retry_on_post:  By default only idempotent methods are retried.  Set
-                        this to True to also retry POST / PATCH requests.
+        retry_config:   Controls retry count, backoff, the deadline and retry conditions.
+        retry_on_post:  Retry POST and PATCH even without an idempotency key. Unsafe: a request
+                        that reached the server but whose response was lost runs twice. Prefer
+                        idempotency keys.
+        idempotency_key: ``None`` (default) or ``"auto"``. A request is retried whatever its
+                        method when it carries an idempotency key (header
+                        ``idempotency_header``), because a server that honours keys runs a
+                        given key once. With ``"auto"``, a request whose method is not
+                        idempotent already (POST, PATCH, ...) and that has no key gets a new
+                        UUID4 key, the same on every attempt. Use ``"auto"`` only against
+                        servers that implement idempotency keys: elsewhere the header is
+                        ignored and a retried POST can run twice.
+        idempotency_header: The header that carries the key, matched without regard to case.
 
     Example::
 
@@ -54,19 +109,46 @@ class ResilientSession(requests.Session):
         resp = session.get("https://api.example.com/data")
 
         # Custom config
-        cfg = RetryConfig(max_retries=5, backoff_base=0.5)
+        cfg = RetryConfig(max_retries=5, backoff_base=0.5, deadline=10.0)
         session = ResilientSession(retry_config=cfg)
+
+        # A POST that may be retried, because the server deduplicates by key
+        session.post(url, json=charge, headers={"Idempotency-Key": order_id})
     """
 
     def __init__(
         self,
         retry_config: RetryConfig | None = None,
         retry_on_post: bool = False,
+        idempotency_key: Literal["auto"] | None = None,
+        idempotency_header: str = DEFAULT_IDEMPOTENCY_HEADER,
         **kwargs: Any,
     ) -> None:
+        if idempotency_key is not None and idempotency_key != "auto":
+            raise ValueError(f"idempotency_key must be None or 'auto', got {idempotency_key!r}")
         super().__init__(**kwargs)
         self.retry_config: RetryConfig = retry_config or RetryConfig()
         self.retry_on_post: bool = retry_on_post
+        self.idempotency_key: Literal["auto"] | None = idempotency_key
+        self.idempotency_header: str = idempotency_header
+
+    def _with_idempotency_key(self, method: str, kwargs: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """``kwargs`` for every attempt of this request, and whether the request carries a key.
+
+        The request's own header decides first (``None`` there removes the session's, as in
+        ``requests``); then the session's. With ``"auto"`` a key is added when there is none.
+        The caller's dictionaries are never changed.
+        """
+        name = self.idempotency_header
+        own = _header(kwargs.get("headers"), name)
+        value = own if own is not _Absent else _header(self.headers, name)
+        if _is_key(value):
+            return kwargs, True
+        if self.idempotency_key == "auto" and own is _Absent and method not in IDEMPOTENT_METHODS:
+            headers = dict(kwargs.get("headers") or {})
+            headers[name] = str(uuid.uuid4())
+            return {**kwargs, "headers": headers}, True
+        return kwargs, False
 
     def request(  # type: ignore[override]
         self,
@@ -77,13 +159,20 @@ class ResilientSession(requests.Session):
         """Send a request with automatic retry on transient failures.
 
         Raises:
-            MaxRetriesExceededError: When all attempts are exhausted.
+            DeadlineExceededError: When ``retry_config.deadline`` ran out and no attempt
+                produced a response. A subclass of ``MaxRetriesExceededError``.
+            MaxRetriesExceededError: When all attempts are exhausted and none produced a
+                response, or a connection error may not be retried.
         """
         cfg = self.retry_config
         upper = method.upper()
         url_str: str = url.decode() if isinstance(url, bytes) else url
         safe_url = redact_url(url_str)  # the only form of the URL that may be logged
-        engine = RetryEngine(cfg, upper, retry_non_idempotent=self.retry_on_post)
+        kwargs, has_key = self._with_idempotency_key(upper, kwargs)
+        engine = RetryEngine(cfg, upper, retry_non_idempotent=self.retry_on_post, has_idempotency_key=has_key)
+        # Without a deadline the call reaching requests is exactly the caller's, timeout included.
+        callers_timeout = kwargs.get("timeout")
+        others = {k: v for k, v in kwargs.items() if k != "timeout"}
 
         last_exc: BaseException | None = None
         # The last response received, kept even if a later attempt raised: when attempts run
@@ -102,9 +191,14 @@ class ResilientSession(requests.Session):
                     decision.seconds,
                 )
                 time.sleep(decision.seconds)
+                decision = engine.resume()
+                continue
 
+            attempt_kwargs = kwargs
+            if decision.timeout is not None:
+                attempt_kwargs = {**others, "timeout": _cap_timeout(callers_timeout, decision.timeout)}
             try:
-                response = super().request(method, url, **kwargs)
+                response = super().request(method, url, **attempt_kwargs)
             except (requests.ConnectionError, requests.Timeout) as exc:
                 last_exc = exc
                 kind = ErrorKind.TIMEOUT if isinstance(exc, requests.Timeout) else ErrorKind.CONNECTION
@@ -143,9 +237,22 @@ class ResilientSession(requests.Session):
             assert response is not None  # only a response carries Retry-After
             return response
 
-        # All attempts exhausted.
+        if decision.reason is Reason.DEADLINE:
+            logger.debug(
+                "Deadline of %.2fs reached for %s %s after %d attempts",
+                cfg.deadline,
+                upper,
+                safe_url,
+                engine.attempts,
+            )
+        # All attempts exhausted, or the deadline reached: a response if there was one.
         if response is not None:
             return response
+        if decision.reason is Reason.DEADLINE:
+            raise DeadlineExceededError(
+                f"{upper} {safe_url} did not complete within the {cfg.deadline}s deadline ({engine.attempts} attempts)",
+                last_exception=last_exc,
+            )
         raise MaxRetriesExceededError(
             f"All {cfg.max_retries} attempts failed for {upper} {safe_url}",
             last_exception=last_exc,

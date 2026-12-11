@@ -9,3 +9,11 @@ class MaxRetriesExceededError(Exception):
     def __init__(self, message: str, last_exception: BaseException | None = None) -> None:
         super().__init__(message)
         self.last_exception = last_exception
+
+
+class DeadlineExceededError(MaxRetriesExceededError):
+    """Raised when ``RetryConfig.deadline`` ran out before any attempt produced a response.
+
+    A subclass of ``MaxRetriesExceededError``, so code that catches that keeps working.
+    ``last_exception`` is the error of the last attempt.
+    """

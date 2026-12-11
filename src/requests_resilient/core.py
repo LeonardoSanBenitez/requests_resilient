@@ -247,7 +247,8 @@ class RetryEngine:
             whether or not the server could tell a repeat apart. Unsafe; kept for compatibility.
         has_idempotency_key: the request carries an idempotency key, so the server can recognise
             a repeat and the request may be retried whatever its method.
-        clock: seconds from any fixed point, never going backwards; injectable for tests.
+        clock: seconds from any fixed point, never going backwards; ``time.monotonic`` (looked up
+            when the engine is made) by default. Injectable for tests.
     """
 
     def __init__(
@@ -257,16 +258,16 @@ class RetryEngine:
         retry_non_idempotent: bool = False,
         *,
         has_idempotency_key: bool = False,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.settings = settings
         self.method = method.upper()
         self.repeatable = self.method in IDEMPOTENT_METHODS or has_idempotency_key or (retry_non_idempotent and self.method in OPT_IN_METHODS)
         self.attempts = 0
-        self._clock = clock
+        self._clock = clock if clock is not None else time.monotonic
         self._deadline_at: float | None = None
         if settings.deadline is not None:
-            self._deadline_at = clock() + settings.deadline
+            self._deadline_at = self._clock() + settings.deadline
         # The Retry-After of the most recent attempt. Cleared by a connection error: a stale
         # header from an earlier response must not steer the wait after a failure.
         self._hint: str | None = None

@@ -83,6 +83,10 @@ the server executes a given key once.
 - **Where the options live.** `idempotency_key` and `idempotency_header` are arguments of
   `ResilientSession` and of `configure()`, next to `retry_on_post`, because they are about which
   requests may repeat, not about timing. `RetryConfig` stays the timing policy.
+- **`auto` keys only methods that are not idempotent already.** GET, HEAD, OPTIONS, PUT and
+  DELETE are retried without a key, so a key on them would only be noise to the server.
+- **A header set to `None` on the request removes the session's key**, as it removes any session
+  header in `requests`; `auto` respects that and adds none. An empty value is not a key.
 - **The caller's headers are not mutated.** With `auto`, the adapter copies the request's headers
   before adding the key.
 - **No automatic keys by default.** A key only makes a retry safe if the server honours it, and
