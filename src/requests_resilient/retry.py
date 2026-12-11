@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 import requests
 
-from requests_resilient.core import backoff_delay, parse_retry_after, retry_delay
+from requests_resilient.core import RetryBudget, backoff_delay, parse_retry_after, retry_delay
 
 __all__ = ["RetryConfig", "parse_retry_after", "retry_after_header"]
 
@@ -87,6 +87,9 @@ class RetryConfig:
                           ``RateLimit`` quota) that names no wait. ``None`` (default) uses
                           ``backoff_base``. A rate limit usually needs longer than a failure:
                           for example ``backoff_base=0.05, throttle_backoff_base=1.0``.
+        retry_budget:     A :class:`RetryBudget` shared by all requests a session sends to
+                          one destination, so that retries cannot multiply the load on a
+                          failing server. ``None`` (default) for no budget, until 1.0.
     """
 
     max_retries: int = 3
@@ -102,6 +105,7 @@ class RetryConfig:
     min_attempt_seconds: float = 0.05
     respect_ratelimit: bool = False
     throttle_backoff_base: float | None = None
+    retry_budget: RetryBudget | None = None
 
     def __post_init__(self) -> None:
         if self.throttle_backoff_base is not None and not self.throttle_backoff_base >= 0:

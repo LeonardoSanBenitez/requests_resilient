@@ -3,15 +3,27 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 import uuid
 from collections.abc import Mapping
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import requests
 
-from requests_resilient.core import IDEMPOTENT_METHODS, Decision, ErrorKind, Outcome, Reason, RetryEngine, Sleep, Stop
-from requests_resilient.errors import DeadlineExceededError, MaxRetriesExceededError
+from requests_resilient.core import (
+    IDEMPOTENT_METHODS,
+    BudgetState,
+    Decision,
+    ErrorKind,
+    Outcome,
+    Reason,
+    RetryEngine,
+    Sleep,
+    Stop,
+)
+from requests_resilient.errors import DeadlineExceededError, MaxRetriesExceededError, RetryBudgetExhaustedError
 from requests_resilient.retry import RetryConfig, ratelimit_header, retry_after_header
 
 logger = logging.getLogger(__name__)
@@ -20,6 +32,22 @@ logger = logging.getLogger(__name__)
 DEFAULT_IDEMPOTENCY_HEADER = "Idempotency-Key"
 
 _Absent = object()
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def destination(url: str) -> tuple[str, str, int | None]:
+    """``(scheme, host, port)`` of ``url``, lower-cased, with the scheme's default port filled in.
+
+    The unit a retry budget is kept for: one failing host must not spend another's retries.
+    """
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    try:
+        port = parts.port
+    except ValueError:  # a malformed port: requests will reject the URL itself
+        port = None
+    return scheme, (parts.hostname or "").lower(), port if port is not None else _DEFAULT_PORTS.get(scheme)
 
 
 def _header(headers: object, name: str) -> object:
@@ -131,6 +159,56 @@ class ResilientSession(requests.Session):
         self.retry_on_post: bool = retry_on_post
         self.idempotency_key: Literal["auto"] | None = idempotency_key
         self.idempotency_header: str = idempotency_header
+        # Retry budgets, one per destination, created from retry_config.retry_budget.
+        self._budgets: dict[tuple[str, str, int | None], BudgetState] = {}
+        self._budgets_lock = threading.Lock()
+        self._budgets_swept = time.monotonic()
+        self._shadow_warned: dict[tuple[str, str, int | None], float] = {}
+
+    def _budget_for(self, url: str) -> BudgetState | None:
+        """The budget state of ``url``'s destination, made from the current policy; ``None`` without one.
+
+        States idle for a whole window are dropped, at most once a window, so a client touching
+        many hosts keeps only the recent ones.
+        """
+        policy = self.retry_config.retry_budget
+        if policy is None:
+            return None
+        key = destination(url)
+        with self._budgets_lock:
+            now = time.monotonic()
+            if now - self._budgets_swept >= policy.window:
+                for stale in [k for k, s in self._budgets.items() if s.idle()]:
+                    del self._budgets[stale]
+                    self._shadow_warned.pop(stale, None)
+                self._budgets_swept = now
+            state = self._budgets.get(key)
+            if state is None or state.policy != policy:
+                state = BudgetState(policy)
+                self._budgets[key] = state
+            return state
+
+    def _warn_shadow(self, url: str, state: BudgetState) -> None:
+        """Log, at most once a window per destination, the retries a shadow budget did not refuse."""
+        refused = state.take_shadow_refusals()
+        if not refused:
+            return
+        key = destination(url)
+        now = time.monotonic()
+        with self._budgets_lock:
+            last = self._shadow_warned.get(key)
+            if last is not None and now - last < state.policy.window:
+                return
+            self._shadow_warned[key] = now
+        scheme, host, port = key
+        logger.warning(
+            "Retry budget (shadow mode) for %s://%s:%s would have refused %d retr%s; nothing was refused",
+            scheme,
+            host,
+            port,
+            refused,
+            "y" if refused == 1 else "ies",
+        )
 
     def _with_idempotency_key(self, method: str, kwargs: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         """``kwargs`` for every attempt of this request, and whether the request carries a key.
@@ -169,7 +247,8 @@ class ResilientSession(requests.Session):
         url_str: str = url.decode() if isinstance(url, bytes) else url
         safe_url = redact_url(url_str)  # the only form of the URL that may be logged
         kwargs, has_key = self._with_idempotency_key(upper, kwargs)
-        engine = RetryEngine(cfg, upper, retry_non_idempotent=self.retry_on_post, has_idempotency_key=has_key)
+        budget = self._budget_for(url_str)
+        engine = RetryEngine(cfg, upper, retry_non_idempotent=self.retry_on_post, has_idempotency_key=has_key, budget=budget)
         # Without a deadline the call reaching requests is exactly the caller's, timeout included.
         callers_timeout = kwargs.get("timeout")
         others = {k: v for k, v in kwargs.items() if k != "timeout"}
@@ -190,6 +269,8 @@ class ResilientSession(requests.Session):
                     safe_url,
                     decision.seconds,
                 )
+                if budget is not None and budget.policy.mode == "shadow":
+                    self._warn_shadow(url_str, budget)
                 time.sleep(decision.seconds)
                 decision = engine.resume()
                 continue
@@ -246,12 +327,19 @@ class ResilientSession(requests.Session):
                 safe_url,
                 engine.attempts,
             )
-        # All attempts exhausted, or the deadline reached: a response if there was one.
+        if decision.reason is Reason.BUDGET:
+            logger.debug("Retry budget for %s %s spent after %d attempts", upper, safe_url, engine.attempts)
+        # All attempts exhausted, the deadline reached or the budget spent: a response if there was one.
         if response is not None:
             return response
         if decision.reason is Reason.DEADLINE:
             raise DeadlineExceededError(
                 f"{upper} {safe_url} did not complete within the {cfg.deadline}s deadline ({engine.attempts} attempts)",
+                last_exception=last_exc,
+            )
+        if decision.reason is Reason.BUDGET:
+            raise RetryBudgetExhaustedError(
+                f"{upper} {safe_url} failed and the retry budget for its destination is spent ({engine.attempts} attempts)",
                 last_exception=last_exc,
             )
         raise MaxRetriesExceededError(

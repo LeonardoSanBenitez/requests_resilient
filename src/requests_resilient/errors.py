@@ -17,3 +17,9 @@ class DeadlineExceededError(MaxRetriesExceededError):
     A subclass of ``MaxRetriesExceededError``, so code that catches that keeps working.
     ``last_exception`` is the error of the last attempt.
     """
+
+
+class RetryBudgetExhaustedError(MaxRetriesExceededError):
+    """Raised when the retry budget of the destination refused a retry and no attempt produced a
+    response. A subclass of ``MaxRetriesExceededError``; ``last_exception`` is the last attempt's error.
+    """

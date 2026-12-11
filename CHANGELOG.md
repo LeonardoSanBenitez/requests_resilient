@@ -5,6 +5,20 @@ This project follows [Semantic Versioning](https://semver.org/): patch releases 
 minor releases add to the public API without changing what already exists, and major releases may
 change it with a documented migration.
 
+## Unreleased
+
+### Added
+- `RetryConfig(retry_budget=RetryBudget())`: a retry budget shared by all requests a session
+  sends to one destination (scheme, host, port). Retries may add up to 20% of the requests of
+  the last 10 seconds, plus 10 retries a second so that a client making few requests can
+  always retry (Finagle's defaults; all three are parameters). In an outage this keeps the
+  load a client adds near 1.2 times its request rate, where without a budget it is up to
+  `max_retries` times. A refused retry returns the last response, or raises
+  `RetryBudgetExhaustedError` (a `MaxRetriesExceededError`) if there was none.
+  `RetryBudget(mode="shadow")` refuses nothing and logs, at most once per window and
+  destination, what it would have refused. Off by default until 1.0.
+  See `docs/design/0004-retry-budget.md`.
+
 ## 0.4.0 - 2026-12-11
 
 ### Added
