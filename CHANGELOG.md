@@ -5,6 +5,18 @@ This project follows [Semantic Versioning](https://semver.org/): patch releases 
 minor releases add to the public API without changing what already exists, and major releases may
 change it with a documented migration.
 
+## Unreleased
+
+### Added
+- httpx support, sync and async: `requests_resilient.httpx.ResilientTransport` and
+  `AsyncResilientTransport` wrap any httpx transport with the same `RetryConfig` policy
+  (backoff, `Retry-After`, deadline, idempotency keys, throttling, retry budget, circuit
+  breaker). Install with `pip install requests_resilient[httpx]`; `import requests_resilient`
+  does not import httpx. httpx's own exceptions are raised again when no attempt produced a
+  response; `CircuitOpenError` is raised when the breaker refused before anything was sent.
+  A request whose body is a stream is sent once. Async waits use `anyio`, so asyncio and
+  trio both work. See `docs/design/0006-httpx-adapter.md`.
+
 ## 0.5.1 - 2026-12-11
 
 ### Fixed

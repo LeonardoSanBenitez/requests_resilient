@@ -188,10 +188,32 @@ as failures too. Each state change is logged at WARNING.
 As with the budget, `CircuitBreaker(mode="shadow")` refuses nothing and logs what it would do,
 and the breaker is off by default until 1.0.
 
-## Asynchronous requests
+## httpx, sync and async
 
-**Removed in v0.3.0.** There is no `async_get`. For async HTTP with retry, use `httpx` with
-`tenacity`, or run the synchronous call in a thread so it does not block the event loop:
+The same policy drives httpx through a transport (`pip install requests_resilient[httpx]`):
+
+```python
+import httpx
+from requests_resilient import RetryConfig
+from requests_resilient.httpx import AsyncResilientTransport, ResilientTransport
+
+client = httpx.Client(transport=ResilientTransport(retry_config=RetryConfig(deadline=10.0)))
+async_client = httpx.AsyncClient(transport=AsyncResilientTransport())
+```
+
+Everything above applies, with three httpx-specific points. When no attempt produced a
+response, the last httpx exception (`httpx.ConnectError`, `httpx.ReadTimeout`, ...) is raised
+again, so code written for httpx keeps working; the one exception of ours you can see is
+`CircuitOpenError`, when the breaker refused before anything was sent. A request whose body is
+a stream (a generator, a file in a multipart form) is sent once: pass `content=bytes` to make
+an upload retryable. And `RetryConfig.is_retryable` receives the `httpx.Response`. The async
+transport waits with `anyio`, so it works under asyncio and trio.
+
+## Asynchronous requests with `requests`
+
+**Removed in v0.3.0.** There is no `async_get`. For async HTTP with retry, use
+`AsyncResilientTransport` with httpx (above), or run the synchronous call in a thread so it does
+not block the event loop:
 
 ```python
 import asyncio
