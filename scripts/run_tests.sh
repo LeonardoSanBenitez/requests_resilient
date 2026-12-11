@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# This is intended to run from the project's base directory
-# python3 -m pip install -e ".[dev]"
+# Runs every check CI runs, in the same order, and stops at the first failure.
+# Run from the repository root, after: python -m pip install -e ".[dev]"
+set -euo pipefail
 
-export PYTHONPATH=./src
-mypy ./src
-ruff check ./src ./tests
-ruff format --check ./src ./tests
-python3 -m unittest discover -s tests
+mypy src/
+mypy --strict src/
+ruff check src/ tests/
+ruff format --check src/ tests/
+python -m pytest tests/

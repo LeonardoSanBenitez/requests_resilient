@@ -23,7 +23,8 @@ Python 3.10 or newer is required.
 
 ## Running the checks
 
-One command runs every check CI runs (mypy in strict mode, ruff lint, ruff format, the tests):
+One command runs every check CI runs (mypy, mypy in strict mode, ruff lint, ruff format, the
+tests) and stops at the first failure:
 
 ```bash
 bash scripts/run_tests.sh
@@ -32,11 +33,14 @@ bash scripts/run_tests.sh
 Or run them one at a time:
 
 ```bash
-mypy ./src
-ruff check ./src ./tests
-ruff format --check ./src ./tests
-python3 -m unittest discover -s tests
+mypy src/
+mypy --strict src/
+ruff check src/ tests/
+ruff format --check src/ tests/
+python -m pytest tests/
 ```
+
+The tests are written for pytest; `python -m unittest` finds none of them.
 
 To test in a container:
 
