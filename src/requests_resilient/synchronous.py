@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import requests
 
 from requests_resilient.retry import RetryConfig
-from requests_resilient.session import ResilientSession
+from requests_resilient.session import DEFAULT_IDEMPOTENCY_HEADER, ResilientSession
 
 # Module-level default session — created lazily.
 _default_session: ResilientSession | None = None
@@ -27,16 +27,24 @@ def _session() -> ResilientSession:
     return _default_session
 
 
-def configure(retry_config: RetryConfig | None = None, retry_on_post: bool = False) -> None:
+def configure(
+    retry_config: RetryConfig | None = None,
+    retry_on_post: bool = False,
+    idempotency_key: Literal["auto"] | None = None,
+    idempotency_header: str = DEFAULT_IDEMPOTENCY_HEADER,
+) -> None:
     """Replace the module-level default session with new settings.
 
     Call this once at application startup if you need non-default retry
-    behaviour for the convenience functions.
+    behaviour for the convenience functions. The arguments are those of
+    :class:`ResilientSession`.
     """
     global _default_session
     _default_session = ResilientSession(
         retry_config=retry_config,
         retry_on_post=retry_on_post,
+        idempotency_key=idempotency_key,
+        idempotency_header=idempotency_header,
     )
 
 
@@ -51,7 +59,7 @@ def get(url: str, **kwargs: Any) -> requests.Response:
 
 
 def post(url: str, **kwargs: Any) -> requests.Response:
-    """Send a POST request.  Retries only if ``retry_on_post=True`` in config."""
+    """Send a POST request. Retried only with an idempotency key, or ``retry_on_post=True``."""
     return _session().post(url, **kwargs)
 
 
@@ -61,7 +69,7 @@ def put(url: str, **kwargs: Any) -> requests.Response:
 
 
 def patch(url: str, **kwargs: Any) -> requests.Response:
-    """Send a PATCH request."""
+    """Send a PATCH request. Retried only with an idempotency key, or ``retry_on_post=True``."""
     return _session().patch(url, **kwargs)
 
 

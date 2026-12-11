@@ -30,8 +30,51 @@ r = session.get('https://api.example.com/v1/items')
 ## What gets retried
 
 By default: 5xx responses, 429 Too Many Requests, and connection/timeout errors — and only on
-idempotent methods (GET, HEAD, OPTIONS, PUT, DELETE). POST and PATCH are left alone unless you
-pass `retry_on_post=True`, because retrying a non-idempotent request can duplicate a side effect.
+idempotent methods (GET, HEAD, OPTIONS, PUT, DELETE). POST and PATCH are left alone unless the
+request carries an idempotency key (below), because retrying a request the server already ran
+can duplicate a side effect: a second charge, a second order.
+
+## Retrying POST safely: idempotency keys
+
+A server that supports idempotency keys (Stripe does; the `Idempotency-Key` header is an IETF
+draft) runs a given key once and answers a repeat with the first result. A request carrying such
+a key is retried whatever its method, and the same key is sent on every attempt:
+
+```python
+session = ResilientSession()
+session.post(url, json=order, headers={'Idempotency-Key': order_id})
+```
+
+The header is found on the request or on the session, in any letter case. If your server uses
+another name, pass `idempotency_header='X-Request-Id'`.
+
+To have a key generated for you, pass `idempotency_key='auto'`: a POST, PATCH or other
+non-idempotent request without a key gets a new UUID4 key, kept across its retries. Use it only
+against servers that implement keys. Elsewhere the header is ignored, and a retried POST can run
+twice; that is why it is not the default.
+
+`retry_on_post=True` still retries POST and PATCH without a key. It is the unsafe option, kept
+for compatibility.
+
+## A deadline for the whole request
+
+`max_retries` bounds the number of attempts, not the time they take. `deadline` bounds the time,
+attempts and waits together:
+
+```python
+session = ResilientSession(retry_config=RetryConfig(max_retries=10, deadline=5.0))
+r = session.get(url, timeout=2.0)
+```
+
+Each attempt's timeout is what is left of the deadline, or yours if that is smaller (each part of
+a `(connect, read)` pair separately). No wait starts that would end past the deadline, and a retry
+is not made with less than `min_attempt_seconds` (default 0.05s) left. When the deadline stops the
+request, you get the last response if there was one, as when the attempts run out; otherwise
+`DeadlineExceededError`, a subclass of `MaxRetriesExceededError`.
+
+One limit to know: `requests` has no total timeout for a single attempt. Its `timeout` limits
+connecting and each wait for bytes, so a server sending a body very slowly can keep one attempt
+running past the deadline. No retry starts after it.
 
 ## Rate limits: `Retry-After`
 
