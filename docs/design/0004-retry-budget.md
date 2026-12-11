@@ -1,6 +1,7 @@
 # 0004: A retry budget, so that retries cannot multiply an outage
 
-Status: proposed, 2026-12-11. Targets M3 (0.5.0). Builds on 0001 (the engine does no I/O),
+Status: accepted, 2026-12-11 (after a second reading: policy and state split, idle states dropped,
+shadow logging in the session). Targets M3 (0.5.0). Builds on 0001 (the engine does no I/O),
 0002 (one deadline) and 0003 (throttling told apart from failure). The circuit breaker, which
 shares the sliding window defined here, is design 0005.
 
@@ -73,9 +74,16 @@ injected as everywhere else.
   threads pass the check before any recorded, and break the guarantee above. A retry spent and
   then not made (the deadline stopped it after the wait) stays counted: an overcount, which
   errs on the safe side. The engine still does no I/O; the budget is a counter with a clock.
+- **Policy and state are separate objects.** `RetryBudget` is a frozen policy (ratio, reserve,
+  window, mode) and lives in `RetryConfig`, which several sessions may share. The counters
+  (`BudgetState`, one `SlidingWindow` each) are created from it by the session. Putting the
+  counters in the config would make two sessions that share a config share a budget by
+  accident.
 - **One budget per destination**, `(scheme, host, port)`, held by the `ResilientSession`. One
   failing host must not spend the retries of a healthy one. Module-level functions use the
-  default session, so they share its budgets.
+  default session, so they share its budgets. A destination idle for longer than the window
+  holds nothing worth keeping, so its state is dropped the next time the session looks a state
+  up; a crawler touching thousands of hosts keeps only the recent ones.
 - **Thread safety.** A `requests.Session` is often shared across threads, so the window takes a
   lock (`threading.Lock`, standard library). The lock covers counter updates only, never I/O.
 - **What the caller gets on `BUDGET`** is what it gets on `ATTEMPTS`: the last response if there
@@ -91,7 +99,10 @@ during an outage. So:
 - `RetryConfig(retry_budget=RetryBudget())`: enforced, with the defaults above.
 - `RetryBudget(mode="shadow")`: counts and decides, enforces nothing, and logs at WARNING once
   per window when it would have refused a retry. The way to try a budget on production
-  traffic before trusting it (resilience4j's metrics-only mode).
+  traffic before trusting it (resilience4j's metrics-only mode). The state counts the refusals
+  it did not enforce; the session, not the engine, writes the log line (the engine does no I/O).
+  A refusal not enforced records no retry: shadow mode counts what an enforced budget would have
+  done, so that its log says the truth about the enforced setting.
 - The default becomes an enforced budget in 1.0, listed with the other held-back defaults.
 
 ## What changes for a user who changes nothing
