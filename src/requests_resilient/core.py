@@ -67,8 +67,10 @@ class Reason(enum.Enum):
     """Why the engine asked for a wait, or why it stopped."""
 
     # Sleep reasons
-    BACKOFF = "backoff"
+    BACKOFF = "backoff"  # a failure: the configured backoff
+    THROTTLED = "throttled"  # throttling (429, or a spent RateLimit quota): the backoff
     RETRY_AFTER = "retry_after"
+    RATELIMIT = "ratelimit"  # the window of a spent RateLimit quota
     # Stop reasons
     ACCEPTED = "accepted"  # the response is not retryable: hand it back
     NON_IDEMPOTENT = "non_idempotent"  # retryable response, but the method may not be repeated
@@ -84,13 +86,15 @@ class Outcome:
 
     Exactly one of ``status`` and ``error`` is set. ``retryable`` is the caller's
     classification of a response (``RetryConfig.is_retryable``) and is ignored for errors.
-    ``retry_after`` is the raw ``Retry-After`` header value, if the response had one.
+    ``retry_after`` and ``ratelimit`` are the raw ``Retry-After`` and ``RateLimit`` header
+    values, if the response had them.
     """
 
     status: int | None = None
     error: ErrorKind | None = None
     retryable: bool = False
     retry_after: str | None = None
+    ratelimit: str | None = None
 
     def __post_init__(self) -> None:
         if (self.status is None) == (self.error is None):
@@ -139,20 +143,27 @@ class RetrySettings(Protocol):
     retry_after_max: float
     deadline: float | None
     min_attempt_seconds: float
+    respect_ratelimit: bool
+    throttle_backoff_base: float | None
 
 
-def backoff_delay(settings: RetrySettings, attempt: int) -> float:
+def backoff_delay(settings: RetrySettings, attempt: int, throttled: bool = False) -> float:
     """Seconds to wait before retry number ``attempt`` (1-indexed); 0.0 for ``attempt <= 0``.
 
     ``min(base * factor ** (attempt - 1), max)``, then, with jitter, scaled by a uniform
     factor in [0.5, 1.0). A growth too large for a float is the cap, never an error.
+    ``base`` is ``throttle_backoff_base`` for a ``throttled`` response when that is set, else
+    ``backoff_base``.
     """
     if attempt <= 0:
         return 0.0
-    if settings.backoff_base == 0:
+    base = settings.backoff_base
+    if throttled and settings.throttle_backoff_base is not None:
+        base = settings.throttle_backoff_base
+    if base == 0:
         return 0.0
     try:
-        raw = min(settings.backoff_base * float(settings.backoff_factor ** (attempt - 1)), settings.backoff_max)
+        raw = min(base * float(settings.backoff_factor ** (attempt - 1)), settings.backoff_max)
     except OverflowError:
         raw = settings.backoff_max
     if settings.jitter:
@@ -504,6 +515,9 @@ class RetryEngine:
         # The Retry-After of the most recent attempt. Cleared by a connection error: a stale
         # header from an earlier response must not steer the wait after a failure.
         self._hint: str | None = None
+        # What the most recent response's RateLimit field said; cleared like the hint.
+        self._ratelimit = RateLimitHint()
+        self._throttled = False
 
     def remaining(self) -> float | None:
         """Seconds left before the deadline (negative once past it), or ``None`` without one."""
@@ -540,21 +554,39 @@ class RetryEngine:
         self.attempts += 1
         if outcome.error is not None:
             self._hint = None
+            self._ratelimit = RateLimitHint()
+            self._throttled = False
             if not (self.repeatable and self.settings.retry_on_exception):
                 return Stop(Reason.ERROR_NOT_RETRYABLE)
         else:
             self._hint = outcome.retry_after
+            self._ratelimit = ratelimit_hint(outcome.ratelimit)
+            self._throttled = outcome.status == 429 or self._ratelimit.spent
             if not outcome.retryable:
                 return Stop(Reason.ACCEPTED)
             if not self.repeatable:
                 return Stop(Reason.NON_IDEMPOTENT)
         if self.attempts >= self.settings.max_retries:
             return Stop(Reason.ATTEMPTS)
-        hinted = self.settings.respect_retry_after and parse_retry_after(self._hint) is not None
-        wait = retry_delay(self.settings, self.attempts, self._hint)
+        wait, reason = self._server_wait()
         if wait is None:
+            wait = backoff_delay(self.settings, self.attempts, throttled=self._throttled)
+            reason = Reason.THROTTLED if self._throttled else Reason.BACKOFF
+        elif wait > self.settings.retry_after_max:
             return Stop(Reason.RETRY_AFTER_TOO_LONG)
         left = self.remaining()
         if left is not None and not self._fits(left - wait):
             return Stop(Reason.DEADLINE)
-        return Sleep(wait, Reason.RETRY_AFTER if hinted else Reason.BACKOFF)
+        return Sleep(wait, reason)
+
+    def _server_wait(self) -> tuple[float | None, Reason]:
+        """The wait the server named, and how: ``Retry-After`` first, then a spent
+        ``RateLimit`` window (the draft gives ``Retry-After`` precedence); ``None`` if neither.
+        """
+        if self.settings.respect_retry_after:
+            hinted = parse_retry_after(self._hint)
+            if hinted is not None:
+                return hinted, Reason.RETRY_AFTER
+        if self.settings.respect_ratelimit and self._ratelimit.wait is not None:
+            return self._ratelimit.wait, Reason.RATELIMIT
+        return None, Reason.BACKOFF

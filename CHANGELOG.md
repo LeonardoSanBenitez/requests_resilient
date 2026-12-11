@@ -20,6 +20,11 @@ change it with a documented migration.
   `ResilientSession(idempotency_key="auto")` gives POST, PATCH and other non-idempotent requests
   a UUID4 key when they have none. Both options are also arguments of `configure()`.
   See `docs/design/0002-deadline-and-idempotency.md`.
+- `RetryConfig(throttle_backoff_base=...)`: a base wait for throttled responses (429, or a spent
+  `RateLimit` quota) of their own, as rate limits usually need longer than failures. The
+  default, `None`, uses `backoff_base` as before.
+- `RetryConfig(respect_ratelimit=...)`, default `True`: see "Changed".
+  See `docs/design/0003-rate-limits.md`.
 
 ### Fixed
 - A very large retry attempt number (for example `RetryConfig.wait_for_attempt(1100)` with the
@@ -27,6 +32,12 @@ change it with a documented migration.
   caps at `backoff_max` whatever the attempt number.
 
 ### Changed
+- A retryable response whose IETF `RateLimit` field shows a spent quota, for example
+  `RateLimit: "default";a=0;w=30`, and that has no usable `Retry-After`, now waits the window
+  the server named (30 seconds here) instead of the exponential backoff, with no jitter, capped
+  by `retry_after_max` like `Retry-After`. Both the current draft's `a`/`w` and the older
+  `r`/`t` parameters are read; a malformed field is ignored. `respect_ratelimit=False` restores
+  the old waits.
 - Internal: the retry decisions (retry or not, how long to wait, when to stop) moved out of
   `ResilientSession` into `requests_resilient.core`, an engine that performs no I/O and imports
   only the standard library. `ResilientSession` now drives it. This is groundwork for supporting
@@ -34,7 +45,8 @@ change it with a documented migration.
   `requests_resilient.core` is provisional and may change before 1.0.
 
 ### Notes
-- No behaviour change and no change to the existing public API. A new characterization suite
+- Apart from the `RateLimit` entry under "Changed", code that changes nothing behaves as in
+  0.3.2, and the existing public API is unchanged. A characterization suite
   (`tests/test_session_behaviour.py`) pins down the retry behaviour of 0.3.2 and passes unchanged.
 
 ## 0.3.2 - 2026-11-13

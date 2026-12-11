@@ -20,8 +20,8 @@ def _default_is_retryable(response: requests.Response) -> bool:
     return response.status_code >= 500 or response.status_code == 429
 
 
-def retry_after_header(response: object) -> str | None:
-    """The raw ``Retry-After`` value of ``response``, or ``None``.
+def header_value(response: object, name: str) -> str | None:
+    """The raw value of header ``name`` on ``response``, or ``None``.
 
     Never raises because of the response object. A real ``requests.Response`` always has
     ``.headers``, but this library is handed test doubles and duck-typed fakes, and crashing
@@ -30,8 +30,18 @@ def retry_after_header(response: object) -> str | None:
     headers = getattr(response, "headers", None)
     if headers is None or not hasattr(headers, "get"):
         return None
-    raw = headers.get("Retry-After")
+    raw = headers.get(name)
     return raw if isinstance(raw, str) else None
+
+
+def retry_after_header(response: object) -> str | None:
+    """The raw ``Retry-After`` value of ``response``, or ``None``."""
+    return header_value(response, "Retry-After")
+
+
+def ratelimit_header(response: object) -> str | None:
+    """The raw ``RateLimit`` value of ``response``, or ``None``."""
+    return header_value(response, "RateLimit")
 
 
 @dataclass
@@ -66,6 +76,15 @@ class RetryConfig:
                           attempt running past the deadline; no retry starts after it.
         min_attempt_seconds: The least time left that is worth an attempt. A retry that
                           would start with less is not made. The default, 0.05, is a guess.
+        respect_ratelimit: If True (default), a retryable response whose IETF ``RateLimit``
+                          field shows a spent quota (``a=0``, or ``r=0`` in older drafts) waits
+                          that quota's window (``w``, or ``t``) instead of the backoff, when it
+                          has no usable ``Retry-After``. The window is capped by
+                          ``retry_after_max`` and the deadline, as ``Retry-After`` is.
+        throttle_backoff_base: Base wait for a throttled response (429, or a spent
+                          ``RateLimit`` quota) that names no wait. ``None`` (default) uses
+                          ``backoff_base``. A rate limit usually needs longer than a failure:
+                          for example ``backoff_base=0.05, throttle_backoff_base=1.0``.
     """
 
     max_retries: int = 3
@@ -79,8 +98,12 @@ class RetryConfig:
     retry_after_max: float = 120.0
     deadline: float | None = None
     min_attempt_seconds: float = 0.05
+    respect_ratelimit: bool = True
+    throttle_backoff_base: float | None = None
 
     def __post_init__(self) -> None:
+        if self.throttle_backoff_base is not None and not self.throttle_backoff_base >= 0:
+            raise ValueError(f"throttle_backoff_base must be None or zero or more, got {self.throttle_backoff_base!r}")
         # Written as "not (x > 0)" so that NaN, which compares false with everything, fails too.
         if self.deadline is not None and not self.deadline > 0:
             raise ValueError(f"deadline must be None or a positive number of seconds, got {self.deadline!r}")

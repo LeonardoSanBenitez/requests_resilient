@@ -108,11 +108,11 @@ class TestEngine:
 
     def test_unusable_retry_after_falls_back_to_backoff(self) -> None:
         e = RetryEngine(cfg(backoff_base=1.0), "GET")
-        assert e.observe(Outcome(status=429, retryable=True, retry_after="soon")) == Sleep(1.0, Reason.BACKOFF)
+        assert e.observe(Outcome(status=429, retryable=True, retry_after="soon")) == Sleep(1.0, Reason.THROTTLED)
 
     def test_ignored_retry_after_is_backoff(self) -> None:
         e = RetryEngine(cfg(backoff_base=1.0, respect_retry_after=False), "GET")
-        assert e.observe(Outcome(status=429, retryable=True, retry_after="7")) == Sleep(1.0, Reason.BACKOFF)
+        assert e.observe(Outcome(status=429, retryable=True, retry_after="7")) == Sleep(1.0, Reason.THROTTLED)
 
     def test_retry_after_above_the_cap_stops(self) -> None:
         e = RetryEngine(cfg(retry_after_max=5), "GET")
