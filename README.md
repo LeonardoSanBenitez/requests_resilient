@@ -162,6 +162,32 @@ is refused, and a warning is logged, at most once per window for each destinatio
 retry would have been. The budget is off by default until 1.0, so that upgrading changes
 nothing.
 
+## A circuit breaker: stop sending to a host that keeps failing
+
+The retry budget limits retries; it does not stop a client from sending every new request to
+a host that failed the last hundred. A circuit breaker does:
+
+```python
+from requests_resilient import CircuitBreaker, CircuitOpenError, ResilientSession, RetryConfig
+
+session = ResilientSession(retry_config=RetryConfig(circuit_breaker=CircuitBreaker()))
+try:
+    r = session.get('https://api.example.com/v1/items')
+except CircuitOpenError:
+    ...  # the host is known to be failing; nothing was sent
+```
+
+Per destination, once at least 20 attempts in the last 60 seconds were made and half of them
+failed, the breaker opens: requests fail at once with `CircuitOpenError` (a
+`MaxRetriesExceededError`) for 30 seconds. Then 3 probe requests go through; one failure
+reopens it, three successes close it. Connection errors, timeouts and 5xx are failures; 429 and
+a spent `RateLimit` quota count neither way (the host is up and asking you to slow down); 4xx
+is a success. Every number is a parameter, and `slow_call_after=10.0` makes slow responses count
+as failures too. Each state change is logged at WARNING.
+
+As with the budget, `CircuitBreaker(mode="shadow")` refuses nothing and logs what it would do,
+and the breaker is off by default until 1.0.
+
 ## Asynchronous requests
 
 **Removed in v0.3.0.** There is no `async_get`. For async HTTP with retry, use `httpx` with

@@ -19,6 +19,13 @@ class DeadlineExceededError(MaxRetriesExceededError):
     """
 
 
+class CircuitOpenError(MaxRetriesExceededError):
+    """Raised when the destination's circuit breaker refused the request (or a retry) and no
+    attempt produced a response. A subclass of ``MaxRetriesExceededError``; ``last_exception``
+    is the last attempt's error, or ``None`` when no attempt was made.
+    """
+
+
 class RetryBudgetExhaustedError(MaxRetriesExceededError):
     """Raised when the retry budget of the destination refused a retry and no attempt produced a
     response. A subclass of ``MaxRetriesExceededError``; ``last_exception`` is the last attempt's error.

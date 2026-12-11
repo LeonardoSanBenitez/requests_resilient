@@ -14,6 +14,7 @@ import requests
 
 from requests_resilient.core import (
     IDEMPOTENT_METHODS,
+    BreakerState,
     BudgetState,
     Decision,
     ErrorKind,
@@ -23,7 +24,12 @@ from requests_resilient.core import (
     Sleep,
     Stop,
 )
-from requests_resilient.errors import DeadlineExceededError, MaxRetriesExceededError, RetryBudgetExhaustedError
+from requests_resilient.errors import (
+    CircuitOpenError,
+    DeadlineExceededError,
+    MaxRetriesExceededError,
+    RetryBudgetExhaustedError,
+)
 from requests_resilient.retry import RetryConfig, ratelimit_header, retry_after_header
 
 logger = logging.getLogger(__name__)
@@ -164,6 +170,41 @@ class ResilientSession(requests.Session):
         self._budgets_lock = threading.Lock()
         self._budgets_swept = time.monotonic()
         self._shadow_warned: dict[tuple[str, str, int | None], float] = {}
+        # Circuit breakers, one per destination, created from retry_config.circuit_breaker.
+        self._breakers: dict[tuple[str, str, int | None], BreakerState] = {}
+        self._breakers_swept = time.monotonic()
+
+    def _breaker_for(self, url: str) -> BreakerState | None:
+        """The breaker of ``url``'s destination, made from the current policy; ``None`` without one.
+
+        Breakers closed and idle for a whole window are dropped, at most once a window.
+        """
+        policy = self.retry_config.circuit_breaker
+        if policy is None:
+            return None
+        key = destination(url)
+        with self._budgets_lock:
+            now = time.monotonic()
+            if now - self._breakers_swept >= policy.window:
+                for stale in [k for k, b in self._breakers.items() if b.idle()]:
+                    del self._breakers[stale]
+                self._breakers_swept = now
+            breaker = self._breakers.get(key)
+            if breaker is None or breaker.policy != policy:
+                breaker = BreakerState(policy)
+                self._breakers[key] = breaker
+            return breaker
+
+    def _log_transitions(self, url: str, breaker: BreakerState) -> None:
+        """Log each state a destination's breaker entered, at WARNING: an operator wants to know."""
+        moves = breaker.take_transitions()
+        if not moves:
+            return
+        scheme, host, port = destination(url)
+        suffix = " (shadow mode: nothing is refused)" if breaker.policy.mode == "shadow" else ""
+        words = {"open": "opened", "half_open": "half-opened", "closed": "closed"}
+        for state in moves:
+            logger.warning("Circuit breaker for %s://%s:%s %s%s", scheme, host, port, words[state], suffix)
 
     def _budget_for(self, url: str) -> BudgetState | None:
         """The budget state of ``url``'s destination, made from the current policy; ``None`` without one.
@@ -237,18 +278,33 @@ class ResilientSession(requests.Session):
         """Send a request with automatic retry on transient failures.
 
         Raises:
+            CircuitOpenError: When the destination's circuit breaker refused the request
+                before any attempt produced a response.
             DeadlineExceededError: When ``retry_config.deadline`` ran out and no attempt
-                produced a response. A subclass of ``MaxRetriesExceededError``.
-            MaxRetriesExceededError: When all attempts are exhausted and none produced a
-                response, or a connection error may not be retried.
+                produced a response.
+            RetryBudgetExhaustedError: When the destination's retry budget refused a retry
+                and no attempt produced a response.
+            MaxRetriesExceededError: The base of the three above; raised itself when all
+                attempts are exhausted and none produced a response, or a connection error
+                may not be retried.
         """
+        url_str: str = url.decode() if isinstance(url, bytes) else url
+        breaker = self._breaker_for(url_str)
+        try:
+            return self._attempts(method, url, breaker, **kwargs)
+        finally:
+            if breaker is not None:
+                self._log_transitions(url_str, breaker)
+
+    def _attempts(self, method: str, url: str | bytes, breaker: BreakerState | None, **kwargs: Any) -> requests.Response:
+        """The retry loop of ``request``."""
         cfg = self.retry_config
         upper = method.upper()
         url_str: str = url.decode() if isinstance(url, bytes) else url
         safe_url = redact_url(url_str)  # the only form of the URL that may be logged
         kwargs, has_key = self._with_idempotency_key(upper, kwargs)
         budget = self._budget_for(url_str)
-        engine = RetryEngine(cfg, upper, retry_non_idempotent=self.retry_on_post, has_idempotency_key=has_key, budget=budget)
+        engine = RetryEngine(cfg, upper, retry_non_idempotent=self.retry_on_post, has_idempotency_key=has_key, budget=budget, breaker=breaker)
         # Without a deadline the call reaching requests is exactly the caller's, timeout included.
         callers_timeout = kwargs.get("timeout")
         others = {k: v for k, v in kwargs.items() if k != "timeout"}
@@ -335,6 +391,13 @@ class ResilientSession(requests.Session):
         if decision.reason is Reason.DEADLINE:
             raise DeadlineExceededError(
                 f"{upper} {safe_url} did not complete within the {cfg.deadline}s deadline ({engine.attempts} attempts)",
+                last_exception=last_exc,
+            )
+        if decision.reason is Reason.CIRCUIT_OPEN:
+            assert breaker is not None  # only a breaker refuses with CIRCUIT_OPEN
+            scheme, host, port = destination(url_str)
+            raise CircuitOpenError(
+                f"Circuit open for {scheme}://{host}:{port}; next probe in {breaker.reopens_in():.1f}s ({upper} {safe_url})",
                 last_exception=last_exc,
             )
         if decision.reason is Reason.BUDGET:
